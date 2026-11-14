@@ -3,6 +3,7 @@ const { pool } = require('../config/db');
 const notificationService = require('./notification.service');
 const QuoteRequestService = require('./quoteRequest.service');
 const BookingRequestService = require('./bookingRequest.service');
+const { isUKMobile, isUKLandline, canReceiveSMS } = require('../utils/phoneNormalizer');
 
 const MANAGER_AGENCY_DOMAINS = [
   'jlgroup.uk',
@@ -12,7 +13,12 @@ const MANAGER_AGENCY_DOMAINS = [
   'burchelledwards.co.uk',
   'apmaintenance.uk',
   'nexusfms.com',
-  'allpurposegroup.co.uk'
+  'allpurposegroup.co.uk',
+  'haart.co.uk',
+  'truemanestates.co.uk',
+  'ngservices.co.uk',
+  'propertygroup.com',
+  'sterlingfms.com'
 ];
 
 const isManagerEmail = (candidateEmail, senderEmail = null, mgrEmail = null) => {
@@ -21,6 +27,34 @@ const isManagerEmail = (candidateEmail, senderEmail = null, mgrEmail = null) => 
   if (senderEmail && lower === senderEmail.toLowerCase().trim()) return true;
   if (mgrEmail && lower === mgrEmail.toLowerCase().trim()) return true;
   return MANAGER_AGENCY_DOMAINS.some(d => lower.endsWith('@' + d) || lower.includes('@' + d));
+};
+
+const isManagerName = (candidateName, mgrName, mgrEmail) => {
+  if (!candidateName || typeof candidateName !== 'string') return false;
+  const cleanName = candidateName.toLowerCase().replace(/[^a-z0-9]/g, ' ').trim();
+  if (!cleanName || cleanName === 'resident' || cleanName === 'tenant') return false;
+
+  if (mgrName && typeof mgrName === 'string') {
+    const cleanMgr = mgrName.toLowerCase().replace(/[^a-z0-9]/g, ' ').trim();
+    if (cleanName === cleanMgr) return true;
+    const mgrWords = cleanMgr.split(/\s+/).filter(w => w.length > 2);
+    const nameWords = cleanName.split(/\s+/).filter(w => w.length > 2);
+    if (mgrWords.length > 0 && nameWords.length > 0) {
+      if (mgrWords.every(w => cleanName.includes(w)) || nameWords.every(w => cleanMgr.includes(w))) {
+        return true;
+      }
+    }
+  }
+
+  if (mgrEmail && typeof mgrEmail === 'string') {
+    const emailPrefix = mgrEmail.split('@')[0].toLowerCase().replace(/[^a-z0-9]/g, ' ');
+    const nameWords = cleanName.split(/\s+/).filter(w => w.length > 2);
+    if (nameWords.length >= 2 && nameWords.every(w => emailPrefix.includes(w))) {
+      return true;
+    }
+  }
+
+  return false;
 };
 
 /**
@@ -113,14 +147,27 @@ const createWorkOrderEntity = async (data, user = null, dbConnection = null) => 
     throw err;
   }
 
+  const hours = parseFloat(duration_hours || durationHours || 1.5);
+  const stage = pipeline_stage || section || 'Quotes';
+  const mgrName = (manager_name || managerName || (user ? user.full_name : null) || 'Office Admin').trim();
+
+  // Guard: Check if extracted resName is actually the Property Manager or Sender
+  const isResNameManager = isManagerName(resName, mgrName, actualMgrEmail);
+  const isResPhoneLandline = isUKLandline(resPhone);
+
+  if (isResNameManager) {
+    console.warn(`[workOrderService] ⚠️ Guard: resident_name '${resName}' matches manager/sender '${mgrName || actualMgrEmail}'. Relabeling to 'Resident (Awaiting Details)' to avoid treating manager as tenant.`);
+    resName = 'Resident (Awaiting Details)';
+  }
+
   // 1. If resident_id is passed, fetch real resident details from residents table
-  if (resId) {
+  if (resId && !isResNameManager) {
     const cleanResId = String(resId).replace(/^(ten-|res-)/, '');
     const [resRows] = await db.query('SELECT * FROM residents WHERE id = ?', [cleanResId]);
     if (resRows.length > 0) {
       const resObj = resRows[0];
       resId = resObj.id;
-      if (!resName) resName = resObj.full_name;
+      if (!resName || resName === 'Resident (Awaiting Details)') resName = resObj.full_name;
       resPhone = resObj.phone;
       resAddress = resObj.address;
       if (resObj.email && !isManagerEmail(resObj.email, origSenderEmail, actualMgrEmail)) {
@@ -130,7 +177,8 @@ const createWorkOrderEntity = async (data, user = null, dbConnection = null) => 
   }
 
   // 2. If resident_id is NOT passed, auto-link or create resident record in residents table
-  if (!resId && resName && resPhone && resAddress) {
+  // DO NOT create resident record if resident name matches manager or if phone is a corporate landline
+  if (!resId && resName && resPhone && resAddress && !isResNameManager && !isResPhoneLandline) {
     const safeResEmail = isManagerEmail(resEmail, origSenderEmail, actualMgrEmail) ? null : resEmail;
     const [existingRes] = await db.query('SELECT id FROM residents WHERE phone = ? AND full_name = ?', [resPhone, resName]);
     if (existingRes.length > 0) {
@@ -144,9 +192,6 @@ const createWorkOrderEntity = async (data, user = null, dbConnection = null) => 
     }
   }
 
-  const hours = parseFloat(duration_hours || durationHours || 1.5);
-  const stage = pipeline_stage || section || 'Quotes';
-  const mgrName = (manager_name || managerName || (user ? user.full_name : null) || 'Office Admin').trim();
   const quoteVal = quote_amount || quoteAmount ? parseFloat(quote_amount || quoteAmount) : null;
   const schedDate = scheduled_date || scheduledDate || null;
   const schedSlot = scheduled_time_slot || scheduledTimeSlot || null;
@@ -242,7 +287,15 @@ const createWorkOrderEntity = async (data, user = null, dbConnection = null) => 
   // When called from job.controller.js (manual admin path), no transaction wrapper
   // is used — pool auto-commits each statement — so the caller must also trigger
   // photo request after the service returns (already handled by createJob delegation).
-  const shouldTriggerPhotoRequest = (stage === 'Quotes');
+  // Only auto-trigger photo request SMS if:
+  // 1. Stage is 'Quotes'
+  // 2. Resident is NOT the property manager
+  // 3. Resident phone can receive SMS and is NOT a corporate landline (e.g. 01902... or 0121...)
+  const canSendTenantSMS = !isResNameManager && !isResPhoneLandline && canReceiveSMS(resPhone);
+  const shouldTriggerPhotoRequest = (stage === 'Quotes') && canSendTenantSMS;
+  if (stage === 'Quotes' && !canSendTenantSMS) {
+    console.warn(`[workOrderService] ⚠️ Auto photo request SMS suppressed for Job #${jobNumber}: resName='${resName}', resPhone='${resPhone}' (isManager=${isResNameManager}, isLandline=${isResPhoneLandline}). Waiting for admin to add tenant mobile.`);
+  }
 
   if (stage === 'Quotes') {
     const [admins] = await db.query("SELECT id FROM users WHERE role = 'OFFICE_ADMIN'");

@@ -8,6 +8,7 @@ const { dispatchN8NWebhook, getAdminAndOfficeRecipientEmail } = require('../serv
 const { createWorkOrderEntity } = require('../services/workOrder.service');
 const { buildWorkReference, extractReferenceFromText } = require('../utils/workReference');
 const { syncWorkOrderToAsana, deleteAsanaTask } = require('../services/asana.service');
+const { isUKLandline, isUKMobile, canReceiveSMS } = require('../utils/phoneNormalizer');
 
 
 // Helper to format any date input to strict YYYY-MM-DD
@@ -94,6 +95,36 @@ const formatJobRow = (r, role) => {
     ? (typeof r.assigned_staff_ids === 'string' ? JSON.parse(r.assigned_staff_ids) : r.assigned_staff_ids) 
     : (r.assigned_staff_id ? [r.assigned_staff_id] : []);
 
+  // Sanitize resident/tenant vs manager:
+  let rawResidentName = (r.live_resident_name || r.resident_name || '').trim();
+  const rawManagerName = (r.manager_name || '').trim();
+  const rawManagerEmail = (r.manager_email || r.original_sender_email || '').trim();
+
+  // If resident_name matches manager_name or is a known agency/manager name, protect tenant identity
+  const isManagerPattern = /(haart|danielle|wheeler|zack|abbas|martin\s*&\s*co|trueman|sterling)/i;
+  const isManagerResident = (
+    (rawManagerName && rawResidentName.toLowerCase() === rawManagerName.toLowerCase()) ||
+    (rawManagerEmail && rawResidentName && isManagerPattern.test(rawResidentName) && isManagerPattern.test(rawManagerEmail))
+  );
+
+  let finalResidentName = isManagerResident ? 'Resident (Awaiting Details)' : rawResidentName;
+  if (!finalResidentName) {
+    finalResidentName = 'Resident (Awaiting Details)';
+  }
+
+  // Address reconstruction if only town (e.g., "Oldbury" when title has "28 Yew Croft")
+  let rawAddress = (r.live_property_address || r.property_address || '').trim();
+  if (rawAddress && !/\d+/.test(rawAddress) && r.title && /\d+\s+[A-Za-z]+/.test(r.title)) {
+    const streetMatch = r.title.match(/\d+[\s\w]+?(?=\s*-\s*|\s*\/|\s*,|$)/);
+    if (streetMatch && !rawAddress.toLowerCase().includes(streetMatch[0].toLowerCase())) {
+      rawAddress = `${streetMatch[0].trim()}, ${rawAddress}`;
+    }
+  }
+
+  const rawPhone = (r.live_contact_phone || r.contact_phone || '').trim();
+  const phoneIsLandline = isUKLandline(rawPhone);
+  const phoneCanSMS = canReceiveSMS(rawPhone);
+
   const job = {
     id: r.id,
     jobNumber: r.job_number,
@@ -103,16 +134,18 @@ const formatJobRow = (r, role) => {
       r.title,
       r.job_number,
       r.manager_name,
-      r.live_property_address || r.property_address,
+      rawAddress,
       r.description,
       r.original_sender_email || r.manager_email,
       r.work_order_reference
     ),
     tenantId: r.resident_id || null,
-    tenantName: r.live_resident_name || r.resident_name,
-    contactPhone: r.live_contact_phone || r.contact_phone,
+    tenantName: finalResidentName,
+    contactPhone: rawPhone,
+    isLandline: phoneIsLandline,
+    canReceiveSMS: phoneCanSMS,
     contactEmail: r.live_contact_email || r.contact_email || '',
-    address: r.live_property_address || r.property_address,
+    address: rawAddress,
     description: r.description || '',
     durationHours: parseFloat(r.duration_hours || 1.5),
     assignedStaffId: r.assigned_staff_id || null,
@@ -430,12 +463,60 @@ const getJobById = async (req, res, next) => {
       console.warn('[job.controller] Error fetching completion media for single job:', e.message);
     }
 
+    // Proof of Every Message / Audit Trail (Nov 05 Client Specification):
+    // Queries all SMS and Email messages dispatched for this work order to prove tenant contact to agencies.
+    // Uses LEFT JOIN + OR condition to capture both:
+    //   (a) records linked via notifications table (IN_APP + SMS/Email combo)
+    //   (b) records linked directly via work_order_id (SMS-only actions like booking requests)
+    let communicationLogs = [];
+    try {
+      const [commRows] = await pool.query(
+        `SELECT 
+          nd.id,
+          nd.channel,
+          nd.recipient,
+          nd.status,
+          nd.sent_at,
+          nd.created_at,
+          nd.error_message,
+          nd.provider,
+          nd.provider_message_id,
+          COALESCE(n.title, nd.channel) AS title,
+          COALESCE(n.message, '') AS message,
+          COALESCE(n.notification_type, 'SMS_DISPATCH') AS notification_type
+         FROM notification_delivery nd
+         LEFT JOIN notifications n ON nd.notification_id = n.id
+         WHERE 
+           (n.related_entity_type = 'work_orders' AND n.related_entity_id = ?)
+           OR (nd.work_order_id = ? AND nd.notification_id IS NULL)
+         ORDER BY nd.created_at DESC`,
+        [rows[0].id, rows[0].id]
+      );
+      communicationLogs = commRows.map(c => ({
+        id: c.id,
+        channel: c.channel,
+        recipient: c.recipient,
+        status: c.status,
+        sentAt: c.sent_at || c.created_at,
+        title: c.title,
+        message: c.message,
+        type: c.notification_type,
+        provider: c.provider || null,
+        provider_message_id: c.provider_message_id || null,
+        error: c.error_message || null,
+      }));
+    } catch (cErr) {
+      console.warn('[job.controller] Error fetching communication logs:', cErr.message);
+    }
+
     const formatted = formatJobRow(rows[0], req.user ? req.user.role : null);
     formatted.completionPhotos = completionPhotos;
     formatted.completionPhotosCount = completionPhotos.length;
     formatted.completionReport = completionReport;
     formatted.customerPhotos = customerPhotos;
     formatted.customerPhotosCount = customerPhotos.length;
+    formatted.communicationLogs = communicationLogs;
+    formatted.communicationLogsCount = communicationLogs.length;
 
     res.status(200).json({
       success: true,

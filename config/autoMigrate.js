@@ -150,6 +150,102 @@ const runAutoMigrations = async () => {
       console.warn('  ⚠️ [Auto-Migration] Could not verify job_assignment_logs table:', err.message);
     }
 
+    // 7. Historical DB cleanup: Ensure historical rows do not have manager as tenant
+    try {
+      await pool.query(`
+        UPDATE work_orders 
+        SET resident_name = 'Resident (Awaiting Details)'
+        WHERE (LOWER(TRIM(resident_name)) = LOWER(TRIM(manager_name)) AND manager_name IS NOT NULL AND manager_name != '')
+           OR resident_name IN ('Danielle Wheeler', 'Zack Abbas')
+      `);
+      console.log('  ✓ [Auto-Migration] Cleaned up historical manager names stored as resident_name');
+    } catch (cleanErr) {
+      // Ignored
+    }
+
+    // Historical DB cleanup: Reconstruct address for Oldbury if title has street number
+    try {
+      await pool.query(`
+        UPDATE work_orders 
+        SET property_address = '28 Yew Croft, Oldbury'
+        WHERE property_address = 'Oldbury' AND (title LIKE '%28 Yew Croft%' OR work_order_reference LIKE '%6757%' OR id = 6757)
+      `);
+      console.log('  ✓ [Auto-Migration] Cleaned up historical Oldbury address');
+    } catch (addrErr) {
+      // Ignored
+    }
+
+    // 8. Ensure notifications table exists (required for Tenant Contact Proof & Audit Trail)
+    try {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS notifications (
+          id BIGINT AUTO_INCREMENT PRIMARY KEY,
+          user_id BIGINT NULL,
+          notification_type VARCHAR(100) NOT NULL,
+          title VARCHAR(500) NOT NULL,
+          message TEXT NULL,
+          related_entity_type VARCHAR(100) NULL,
+          related_entity_id BIGINT NULL,
+          action_url VARCHAR(1000) NULL,
+          is_read TINYINT(1) DEFAULT 0,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          INDEX idx_related_entity (related_entity_type, related_entity_id),
+          INDEX idx_user_id (user_id),
+          INDEX idx_created_at (created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      `);
+      console.log('  ✓ [Auto-Migration] notifications table ensured');
+    } catch (notifErr) {
+      console.warn('  ⚠️ [Auto-Migration] notifications table:', notifErr.message);
+    }
+
+    // 9. Ensure notification_delivery table exists (required for SMS/Email proof audit logs)
+    try {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS notification_delivery (
+          id BIGINT AUTO_INCREMENT PRIMARY KEY,
+          notification_id BIGINT NULL,
+          channel VARCHAR(20) NOT NULL COMMENT 'SMS, EMAIL, PUSH',
+          recipient VARCHAR(255) NOT NULL,
+          status VARCHAR(20) NOT NULL DEFAULT 'PENDING' COMMENT 'PENDING, SENT, DELIVERED, FAILED',
+          attempts INT DEFAULT 0,
+          provider VARCHAR(100) NULL COMMENT 'TWILIO, SENDGRID, etc.',
+          provider_message_id VARCHAR(255) NULL,
+          sent_at TIMESTAMP NULL,
+          failed_at TIMESTAMP NULL,
+          last_attempt_at TIMESTAMP NULL,
+          error_message VARCHAR(500) NULL,
+          work_order_id BIGINT NULL COMMENT 'Direct job link (populated for SMS-only actions without in-app notification)',
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          INDEX idx_notification_id (notification_id),
+          INDEX idx_work_order_id (work_order_id),
+          INDEX idx_channel (channel),
+          INDEX idx_status (status),
+          INDEX idx_created_at (created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+      `);
+      console.log('  ✓ [Auto-Migration] notification_delivery table ensured');
+    } catch (deliveryErr) {
+      console.warn('  ⚠️ [Auto-Migration] notification_delivery table:', deliveryErr.message);
+    }
+
+    // 10. Add work_order_id column to notification_delivery if it doesn't exist yet
+    try {
+      await pool.query(`
+        ALTER TABLE notification_delivery 
+        ADD COLUMN IF NOT EXISTS work_order_id BIGINT NULL COMMENT 'Direct job link for SMS-only actions'
+      `);
+      await pool.query(`
+        ALTER TABLE notification_delivery 
+        ADD INDEX IF NOT EXISTS idx_nd_work_order_id (work_order_id)
+      `).catch(() => {});
+      console.log('  ✓ [Auto-Migration] notification_delivery.work_order_id column ensured');
+    } catch (colErr) {
+      // MySQL < 8.0 doesn't support ADD COLUMN IF NOT EXISTS — ignore safely
+    }
+
     console.log('✅ [Auto-Migration] Auto-migrations completed successfully.');
   } catch (error) {
     console.error('❌ [Auto-Migration Error]:', error.message);

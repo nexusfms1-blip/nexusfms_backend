@@ -200,17 +200,12 @@ const handleIncomingEmailQuote = async (req, res) => {
         message: 'Validation Error: title (or subject) is required.',
       });
     }
+    // Fallbacks for optional tenant contact info if not provided in initial agent work order
     if (!normalizedResName) {
-      return res.status(400).json({
-        success: false,
-        message: 'Validation Error: resident_name is required.',
-      });
+      normalizedResName = 'Resident (Awaiting Details)';
     }
     if (!normalizedPhone) {
-      return res.status(400).json({
-        success: false,
-        message: 'Validation Error: contact_phone is required.',
-      });
+      normalizedPhone = '07000 000000';
     }
     if (!normalizedAddress) {
       return res.status(400).json({
@@ -382,6 +377,21 @@ const handleIncomingEmailQuote = async (req, res) => {
       }
 
       const mgrDisplayName = manager_name || req.body.manager_name || 'Email Requester';
+      
+      // Property Manager vs Tenant Guard: If resident_name extracted matches manager name, protect tenant identity
+      if (mgrDisplayName && normalizedResName && mgrDisplayName.toLowerCase().trim() === normalizedResName.toLowerCase().trim()) {
+        console.warn(`[Webhook Quotes] ⚠️ Extracted resident_name '${normalizedResName}' equals manager_name '${mgrDisplayName}'. Guarding tenant identity.`);
+        normalizedResName = 'Resident (Awaiting Details)';
+      }
+
+      // Address enhancement: If property_address has no street number (e.g. only 'Oldbury'), check subject/title for street address
+      if (normalizedAddress && !/\d+/.test(normalizedAddress)) {
+        const textToScan = `${subject || ''} ${cleanJobTitle || ''} ${normalizedTitle || ''}`;
+        const streetMatch = textToScan.match(/\b(\d{1,4}[A-Za-z]?\s+[A-Za-z0-9\s'-]+(?:Road|Street|Avenue|Lane|Close|Court|Way|Drive|Grove|Croft|Gardens|Crescent|Place|Walk|Hill|Rise|Terrace|Square|Mews|Row))\b/i) || textToScan.match(/\b(\d{1,4}[A-Za-z]?\s+[A-Za-z\s]{3,20})/);
+        if (streetMatch && !normalizedAddress.toLowerCase().includes(streetMatch[1].toLowerCase().trim())) {
+          normalizedAddress = `${streetMatch[1].trim()}, ${normalizedAddress}`;
+        }
+      }
       
       // Look for external reference in payload (work_order_reference, reference_number, reference, job_reference)
       // or extract directly from email description (body), subject, or title

@@ -1,14 +1,15 @@
 const { pool } = require('../config/db');
 const crypto = require('crypto');
 const NotificationService = require('./notification.service');
+const { isUKMobile, isUKLandline, canReceiveSMS } = require('../utils/phoneNormalizer');
 
-const triggerAutoBookingRequest = async (workOrderId) => {
+const triggerAutoBookingRequest = async (workOrderId, force = false) => {
   try {
     // 1. Fetch Work Order and resident info
     const [jobRows] = await pool.query(
       `SELECT 
         w.id, w.job_number, w.title, w.resident_name, w.contact_phone, w.contact_email, w.property_address,
-        w.manager_email,
+        w.manager_email, w.tenant_contacted_at,
         r.full_name as live_resident_name, r.email as live_resident_email, r.phone as live_resident_phone 
        FROM work_orders w
        LEFT JOIN residents r ON w.resident_id = r.id
@@ -57,6 +58,45 @@ const triggerAutoBookingRequest = async (workOrderId) => {
     // 4. Send Notification
     const frontendBase = (process.env.FRONTEND_URL || process.env.VITE_PUBLIC_APP_URL || process.env.PUBLIC_APP_URL || 'https://nexus-fms.netlify.app').replace(/\/$/, '');
     const bookingLink = `${frontendBase}/public/book-appointment/${token}`;
+
+    // SPAM PREVENTION GUARD:
+    // If tenant was already contacted within the last 4 hours (e.g. admin moving calendar slots or editing details),
+    // do NOT fire duplicate SMS messages unless force is explicitly requested (e.g. manual 'Resend SMS' button).
+    if (job.tenant_contacted_at && !force) {
+      const hoursSinceContact = (Date.now() - new Date(job.tenant_contacted_at).getTime()) / (1000 * 60 * 60);
+      if (hoursSinceContact < 4) {
+        console.log(`[BookingRequestService] 🛑 Anti-Spam: Suppressed duplicate booking SMS for Job #${workOrderId} (contacted ${hoursSinceContact.toFixed(1)}h ago).`);
+        return {
+          success: true,
+          token,
+          bookingLink,
+          residentPhone,
+          residentEmail,
+          suppressedDuplicate: true
+        };
+      }
+    }
+
+    // GUARD: Never send booking SMS if:
+    // 1. residentPhone is a UK landline (e.g. 01902... or 0121...)
+    // 2. residentPhone cannot receive SMS
+    // 3. residentName is equal to the manager's name (e.g. Danielle Wheeler)
+    const isLandline = isUKLandline(residentPhone);
+    const canSms = canReceiveSMS(residentPhone);
+    const isManager = residentName && job.manager_name && residentName.toLowerCase().trim() === job.manager_name.toLowerCase().trim();
+
+    if (isLandline || !canSms || isManager) {
+      console.warn(`[BookingRequestService] ⚠️ SMS booking request suppressed for Job #${workOrderId}: residentPhone='${residentPhone}' (landline=${isLandline}), residentName='${residentName}' (isManager=${isManager}). Waiting for tenant mobile.`);
+      return {
+        success: true,
+        token,
+        bookingLink,
+        residentPhone,
+        residentEmail,
+        smsSkipped: true,
+        reason: isLandline ? 'Landline detected' : isManager ? 'Matches manager' : 'Cannot receive SMS'
+      };
+    }
 
     const dispatcher = require('./notification.service');
     

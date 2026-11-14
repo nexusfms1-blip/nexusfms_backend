@@ -3,6 +3,7 @@ const axios = require('axios');
 const { sendEmail } = require('./notification/providers/email.provider');
 const { sendSms } = require('./notification/providers/sms.provider');
 const { dispatchN8NWebhook } = require('./webhook.service');
+const { isUKLandline, canReceiveSMS } = require('../utils/phoneNormalizer');
 
 let ioInstance = null;
 
@@ -19,7 +20,12 @@ const MANAGER_AGENCY_DOMAINS = [
   'burchelledwards.co.uk',
   'apmaintenance.uk',
   'nexusfms.com',
-  'allpurposegroup.co.uk'
+  'allpurposegroup.co.uk',
+  'haart.co.uk',
+  'truemanestates.co.uk',
+  'ngservices.co.uk',
+  'propertygroup.com',
+  'sterlingfms.com'
 ];
 
 const isManagerEmailAddress = (email, managerEmail = null) => {
@@ -191,19 +197,23 @@ const notificationService = {
         try {
           await this._processChannelDelivery(db, notificationId, 'EMAIL', contactEmail, async () => {
              return await sendEmail({ to: contactEmail, subject: title, body: finalMessage });
-          });
+          }, relatedEntityType === 'work_orders' ? relatedEntityId : null);
         } catch (e) {
           console.warn('[NotificationService] EMAIL delivery failed:', e.message);
         }
       }
 
       if (channels.includes('SMS') && contactPhone) {
-        try {
-          await this._processChannelDelivery(db, notificationId, 'SMS', contactPhone, async () => {
-            return await sendSms({ to: contactPhone, message: finalMessage });
-          });
-        } catch (e) {
-          console.warn('[NotificationService] SMS delivery failed:', e.message);
+        if (isUKLandline(contactPhone)) {
+          console.warn(`[NotificationService] ⚠️ SMS dispatch skipped for ${contactPhone}: UK landline detected. SMS can only be delivered to mobile numbers.`);
+        } else {
+          try {
+            await this._processChannelDelivery(db, notificationId, 'SMS', contactPhone, async () => {
+              return await sendSms({ to: contactPhone, message: finalMessage });
+            }, relatedEntityType === 'work_orders' ? relatedEntityId : null);
+          } catch (e) {
+            console.warn('[NotificationService] SMS delivery failed:', e.message);
+          }
         }
       }
 
@@ -594,12 +604,12 @@ const notificationService = {
 
   },
 
-  async _processChannelDelivery(db, notificationId, channel, recipient, deliveryFn) {
+  async _processChannelDelivery(db, notificationId, channel, recipient, deliveryFn, workOrderId = null) {
     let deliveryId = null;
     try {
       const [trackRes] = await db.query(
-        `INSERT INTO notification_delivery (notification_id, channel, recipient, status, attempts) VALUES (?, ?, ?, 'PENDING', 0)`,
-        [notificationId || null, channel, recipient]
+        `INSERT INTO notification_delivery (notification_id, channel, recipient, status, attempts, work_order_id) VALUES (?, ?, ?, 'PENDING', 0, ?)`,
+        [notificationId || null, channel, recipient, workOrderId || null]
       );
       deliveryId = trackRes.insertId;
     } catch (dbErr) {

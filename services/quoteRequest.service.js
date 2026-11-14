@@ -1,6 +1,7 @@
 const { pool } = require('../config/db');
 const crypto = require('crypto');
 const NotificationService = require('./notification.service');
+const { isUKMobile, isUKLandline, canReceiveSMS } = require('../utils/phoneNormalizer');
 
 const triggerAutoPhotoRequest = async (workOrderId) => {
   try {
@@ -60,6 +61,19 @@ const triggerAutoPhotoRequest = async (workOrderId) => {
     // 3. Prepare upload link
     const frontendBase = (process.env.FRONTEND_URL || process.env.VITE_PUBLIC_APP_URL || process.env.PUBLIC_APP_URL || 'https://nexus-fms.netlify.app').replace(/\/$/, '');
     const uploadLink = `${frontendBase}/quote-request/${finalToken}`;
+
+    // GUARD: Never send photo request SMS if:
+    // 1. residentPhone is a UK landline (e.g. 01902... or 0121...)
+    // 2. residentPhone cannot receive SMS
+    // 3. residentName is equal to the manager's name (e.g. Danielle Wheeler)
+    const isLandline = isUKLandline(residentPhone);
+    const canSms = canReceiveSMS(residentPhone);
+    const isManager = residentName && job.manager_name && residentName.toLowerCase().trim() === job.manager_name.toLowerCase().trim();
+
+    if (isLandline || !canSms || isManager) {
+      console.warn(`[triggerAutoPhotoRequest] ⚠️ SMS photo request suppressed for Work Order #${workOrderId}: residentPhone='${residentPhone}' (landline=${isLandline}), residentName='${residentName}' (isManager=${isManager}). Tenant mobile required.`);
+      return;
+    }
 
     const dispatcher = require('./notification.service');
     

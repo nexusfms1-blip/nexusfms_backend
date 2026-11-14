@@ -52,10 +52,18 @@ const getCloudinaryConfig = async () => {
         }
       }
 
-      if (settings.cloudinaryCloudName !== undefined) cloudName = (settings.cloudinaryCloudName || '').trim();
-      if (settings.cloudinaryApiKey !== undefined) apiKey = (settings.cloudinaryApiKey || '').trim();
-      if (settings.cloudinaryApiSecret !== undefined) apiSecret = (settings.cloudinaryApiSecret || '').trim();
-      if (settings.cloudinaryEnabled !== undefined) isEnabled = Boolean(settings.cloudinaryEnabled);
+      if (settings.cloudinaryCloudName && settings.cloudinaryCloudName.trim()) {
+        cloudName = settings.cloudinaryCloudName.trim();
+      }
+      if (settings.cloudinaryApiKey && settings.cloudinaryApiKey.trim()) {
+        apiKey = settings.cloudinaryApiKey.trim();
+      }
+      if (settings.cloudinaryApiSecret && settings.cloudinaryApiSecret.trim()) {
+        apiSecret = settings.cloudinaryApiSecret.trim();
+      }
+      if (settings.cloudinaryEnabled !== undefined && settings.cloudinaryEnabled !== null) {
+        isEnabled = Boolean(settings.cloudinaryEnabled);
+      }
     }
   } catch (dbErr) {
     console.warn('[CloudinaryService] Could not read system_settings, using env fallback:', dbErr.message);
