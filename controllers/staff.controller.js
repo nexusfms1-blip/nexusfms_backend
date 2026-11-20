@@ -20,6 +20,26 @@ function generateDateRange(startStr, endStr) {
   return dates;
 }
 
+// Robust helper to parse working days safely, handling any nested stringification
+const parseWorkingDays = (raw) => {
+  const validDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  let curr = raw;
+  let iterations = 0;
+  while (typeof curr === 'string' && iterations < 5) {
+    try {
+      curr = JSON.parse(curr);
+      iterations++;
+    } catch {
+      break;
+    }
+  }
+  if (Array.isArray(curr)) {
+    const valid = curr.filter(d => typeof d === 'string' && validDays.includes(d.trim()));
+    if (valid.length > 0) return valid;
+  }
+  return ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+};
+
 // @desc    Get all staff members / technicians
 // @route   GET /api/v1/staff
 // @access  Private (JWT Required)
@@ -90,7 +110,7 @@ const getStaff = async (req, res, next) => {
         phone: r.phone || '',
         role: r.role_title || 'Maintenance Specialist',
         color: r.color_hex || '#009bf2',
-        workingDays: r.working_days_json || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
+        workingDays: parseWorkingDays(r.working_days_json),
         workingHours: {
           start: r.work_start_time ? String(r.work_start_time).substring(0, 5) : '08:00',
           end: r.work_end_time ? String(r.work_end_time).substring(0, 5) : '17:00',
@@ -212,7 +232,7 @@ const getStaffById = async (req, res, next) => {
       phone: r.phone || '',
       role: r.role_title || 'Maintenance Specialist',
       color: r.color_hex || '#009bf2',
-      workingDays: r.working_days_json || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
+      workingDays: parseWorkingDays(r.working_days_json),
       workingHours: {
         start: r.work_start_time ? String(r.work_start_time).substring(0, 5) : '08:00',
         end: r.work_end_time ? String(r.work_end_time).substring(0, 5) : '17:00',
@@ -558,15 +578,7 @@ const updateStaff = async (req, res, next) => {
       );
     }
 
-    let daysArray = workingDays;
-    if (typeof daysArray === 'string') {
-      try {
-        daysArray = JSON.parse(daysArray);
-      } catch (e) {
-        daysArray = daysArray.split(',').map(d => d.trim());
-      }
-    }
-    const daysJson = daysArray ? JSON.stringify(daysArray) : null;
+    const daysJson = workingDays !== undefined ? JSON.stringify(parseWorkingDays(workingDays)) : null;
     const staffHomeAddress = home_address || homeAddress || null;
     const staffHomePostcode = home_postcode || homePostcode || null;
     const staffDutyStatus = dutyStatus || duty_status || null;

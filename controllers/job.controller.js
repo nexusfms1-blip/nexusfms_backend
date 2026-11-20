@@ -9,6 +9,7 @@ const { createWorkOrderEntity } = require('../services/workOrder.service');
 const { buildWorkReference, extractReferenceFromText } = require('../utils/workReference');
 const { syncWorkOrderToAsana, deleteAsanaTask } = require('../services/asana.service');
 const { isUKLandline, isUKMobile, canReceiveSMS } = require('../utils/phoneNormalizer');
+const { normalizeStaffId, isStaffAssignedToJob } = require('../utils/staffId');
 
 
 // Helper to format any date input to strict YYYY-MM-DD
@@ -911,15 +912,7 @@ const updateJobStatus = async (req, res, next) => {
       const currentStaffProfileId = userStaffProfile.length > 0 ? userStaffProfile[0].id : null;
 
       // Check both primary assigned_staff_id and the multi-select assigned_staff_ids JSON array
-      let isOwner = (existing[0].assigned_staff_id === currentStaffProfileId);
-      if (!isOwner && existing[0].assigned_staff_ids) {
-        const multiIds = typeof existing[0].assigned_staff_ids === 'string'
-          ? JSON.parse(existing[0].assigned_staff_ids)
-          : existing[0].assigned_staff_ids;
-        if (Array.isArray(multiIds) && multiIds.includes(currentStaffProfileId)) {
-          isOwner = true;
-        }
-      }
+      const isOwner = isStaffAssignedToJob(currentStaffProfileId, existing[0].assigned_staff_id, existing[0].assigned_staff_ids);
 
       if (!currentStaffProfileId || !isOwner) {
         return res.status(403).json({
@@ -1027,6 +1020,45 @@ const updateJobStatus = async (req, res, next) => {
     if (approvalNotesVal !== undefined) {
       updates.push('manager_approval_notes = ?');
       values.push(approvalNotesVal);
+    }
+
+    // Admin/Office Calendar Overlap Warning: when a drag-drop (or manual edit) sets BOTH a
+    // date and a time slot for a technician, warn before silently double-booking them. The
+    // frontend shows a confirm popup and resends the same request with force_override:true
+    // to proceed anyway — so this never blocks a deliberate overlap, only an accidental one.
+    const forceOverride = req.body.force_override === true || req.body.forceOverride === true;
+    if (schedDate !== undefined && schedSlot !== undefined && schedDate && schedSlot && !forceOverride) {
+      const staffIdsForCheck = [...new Set([
+        ...(rawStaffId !== undefined ? [rawStaffId] : (existing[0].assigned_staff_id ? [existing[0].assigned_staff_id] : [])),
+        ...(cleanStaffIdsArr !== undefined ? cleanStaffIdsArr : []),
+      ])].filter(v => v !== null && v !== undefined);
+
+      if (staffIdsForCheck.length > 0) {
+        const conflictConditions = staffIdsForCheck
+          .map(() => '(assigned_staff_id = ? OR (assigned_staff_ids IS NOT NULL AND JSON_CONTAINS(assigned_staff_ids, CAST(? AS CHAR), "$")))')
+          .join(' OR ');
+        const conflictParams = staffIdsForCheck.flatMap(sId => [sId, sId]);
+
+        const [conflictRows] = await pool.query(
+          `SELECT w.id, w.job_number, w.title, u.full_name as staff_name
+           FROM work_orders w
+           LEFT JOIN staff_profiles sp ON w.assigned_staff_id = sp.id
+           LEFT JOIN users u ON sp.user_id = u.id
+           WHERE w.scheduled_date = ? AND w.scheduled_time_slot = ? AND w.id != ?
+             AND (w.pipeline_stage IS NULL OR w.pipeline_stage NOT IN ('Cancelled', 'Jobs Waiting Booking', 'Jobs Awaiting Booking', 'Waiting Job Booking'))
+             AND (${conflictConditions})`,
+          [schedDate, schedSlot, id, ...conflictParams]
+        );
+
+        if (conflictRows.length > 0) {
+          return res.status(409).json({
+            success: false,
+            overlapWarning: true,
+            message: `Technician already booked at this time (Job #${conflictRows[0].job_number || conflictRows[0].id}: "${conflictRows[0].title}"). Do you still want to overlap?`,
+            conflictingJobs: conflictRows.map(r => ({ id: r.id, jobNumber: r.job_number, title: r.title, staffName: r.staff_name })),
+          });
+        }
+      }
     }
 
     if (updates.length > 0) {
@@ -1539,13 +1571,7 @@ const cancelJob = async (req, res, next) => {
       const [userStaffProfile] = await connection.query('SELECT id FROM staff_profiles WHERE user_id = ?', [req.user.id]);
       const currentStaffProfileId = userStaffProfile.length > 0 ? userStaffProfile[0].id : null;
 
-      let isAssigned = (job.assigned_staff_id === currentStaffProfileId);
-      if (!isAssigned && job.assigned_staff_ids) {
-        const ids = typeof job.assigned_staff_ids === 'string' ? JSON.parse(job.assigned_staff_ids) : job.assigned_staff_ids;
-        if (Array.isArray(ids) && ids.includes(currentStaffProfileId)) {
-          isAssigned = true;
-        }
-      }
+      const isAssigned = isStaffAssignedToJob(currentStaffProfileId, job.assigned_staff_id, job.assigned_staff_ids);
 
       if (!currentStaffProfileId || !isAssigned) {
         connection.release();

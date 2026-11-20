@@ -107,25 +107,48 @@ const extractReferenceFromText = (text) => {
 
   const cleanText = text.replace(/JOB-2026-\d{3,6}/gi, '');
 
+  // Reusable set of label words agents use for a job/works reference (widened to cover
+  // "Our Ref", "Your Ref", "Case Ref", "PO Number" etc. seen in estate-agent emails).
+  const REF_LABELS = '(?:ref(?:erence)?|our\\s*ref(?:erence)?|your\\s*ref(?:erence)?|case\\s*ref(?:erence)?|works?\\s*orders?|orders?|wo|job(?:\\s*ref(?:erence)?)?|purchase\\s*order|po)';
+  const isJunkValue = (val) => /^(no|num|number|date|for|is|to|the|of|in|at|and|a|an|details|none|null)$/i.test(val) || /^JOB-2026-/i.test(val);
+
   // 1. Line-by-line check (e.g. "Ref No: 76680" or "Ref: 76680" or "Works Order: 76680")
   const lines = text.split(/\r?\n/);
   for (const rawLine of lines) {
     const line = rawLine.trim();
-    const lineMatch = line.match(/^(?:ref(?:erence)?|works?\s*orders?|orders?|wo|job(?:\s*ref(?:erence)?)?)\s*(?:no\.?|num(?:ber)?|#)?\s*[:=-]\s*([A-Za-z0-9_-]{2,25})$/i);
+    const lineMatch = line.match(new RegExp(`^${REF_LABELS}\\s*(?:no\\.?|num(?:ber)?|#)?\\s*[:=-]\\s*([A-Za-z0-9_-]{2,25})$`, 'i'));
     if (lineMatch) {
       const val = lineMatch[1].trim();
-      if (!/^(no|num|number|date|for|the|details|none|null)$/i.test(val) && !/^JOB-2026-/i.test(val)) {
-        return val;
-      }
+      if (!isJunkValue(val)) return val;
     }
   }
 
   // 2. Keyword followed by reference anywhere in text: "Ref No: 76680", "Works Order: 76680", "Order No: 76680"
-  const labelMatch = cleanText.match(/\b(?:works?\s*orders?|orders?|job|wo)?\s*(?:ref(?:erence)?|wo|job)\s*(?:no\.?|num(?:ber)?|#)?[\s:=#-]+([A-Za-z0-9_-]{2,25})\b/i);
+  const labelMatch = cleanText.match(new RegExp(`\\b${REF_LABELS}\\s*(?:no\\.?|num(?:ber)?|#)?[\\s:=#-]+([A-Za-z0-9_-]{2,25})\\b`, 'i'));
   if (labelMatch) {
     const val = labelMatch[1].trim();
-    if (!/^(no|num|number|for|is|to|the|of|in|at|and|a|an|date|details|none|null)$/i.test(val) && !/^JOB-2026-/i.test(val)) {
-      return val;
+    if (!isJunkValue(val)) return val;
+  }
+
+  // 2b. Table/HTML cell rows that collapsed into "| Label | Value |" or "Label | Value" when
+  // n8n flattened the original table to plain text (no colon separator present).
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const pipeMatch = line.match(new RegExp(`^\\|?\\s*${REF_LABELS}\\s*(?:no\\.?|num(?:ber)?|#)?\\s*\\|\\s*([A-Za-z0-9_-]{2,25})\\s*\\|?$`, 'i'));
+    if (pipeMatch) {
+      const val = pipeMatch[1].trim();
+      if (!isJunkValue(val)) return val;
+    }
+  }
+
+  // 2c. Table rows where the label and value are separated by a tab or 2+ spaces instead of a
+  // colon (common when a formatted table/cell layout is stripped down to plain text).
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    const gapMatch = line.match(new RegExp(`^${REF_LABELS}\\s*(?:no\\.?|num(?:ber)?|#)?\\s*(?:\\t|\\s{2,})\\s*([A-Za-z0-9_-]{2,25})$`, 'i'));
+    if (gapMatch) {
+      const val = gapMatch[1].trim();
+      if (!isJunkValue(val)) return val;
     }
   }
 

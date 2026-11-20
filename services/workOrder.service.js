@@ -4,6 +4,7 @@ const notificationService = require('./notification.service');
 const QuoteRequestService = require('./quoteRequest.service');
 const BookingRequestService = require('./bookingRequest.service');
 const { isUKMobile, isUKLandline, canReceiveSMS } = require('../utils/phoneNormalizer');
+const { normalizeStaffId } = require('../utils/staffId');
 
 const MANAGER_AGENCY_DOMAINS = [
   'jlgroup.uk',
@@ -196,7 +197,10 @@ const createWorkOrderEntity = async (data, user = null, dbConnection = null) => 
   const schedDate = scheduled_date || scheduledDate || null;
   const schedSlot = scheduled_time_slot || scheduledTimeSlot || null;
   const jobPriority = priority || 'NORMAL';
-  const staffIdsArr = assigned_staff_ids || assignedStaffIds || [];
+  const rawStaffIdsArr = assigned_staff_ids || assignedStaffIds || [];
+  const staffIdsArr = (Array.isArray(rawStaffIdsArr) ? rawStaffIdsArr : [rawStaffIdsArr])
+    .map(normalizeStaffId)
+    .filter(v => v !== null);
   const staffIdsJson = staffIdsArr.length > 0 ? JSON.stringify(staffIdsArr) : null;
   const extRefId = (external_reference_id || reference_id || '').trim() || null;
   const creatorUserId = user ? user.id : null;

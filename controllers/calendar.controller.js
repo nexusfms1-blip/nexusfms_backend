@@ -399,6 +399,43 @@ const getPublicBookingAvailableSlots = async (req, res, next) => {
           message: 'Your allocated technician is not available on this date. Please select another date.',
           availableSlots: [],
         };
+        // Smart Fallback: If the allocated technician is unavailable/on leave on this date,
+        // automatically fallback to other active contractors so tenant is never blocked from booking
+        const [otherStaff] = await pool.query(
+          `SELECT sp.id, u.full_name FROM staff_profiles sp JOIN users u ON sp.user_id = u.id WHERE u.role = 'MAINTENANCE_STAFF' AND (u.is_active = 1 OR u.is_active IS NULL) AND sp.id != ?`,
+          [targetCandidateStaffIds[0]]
+        );
+        const fallbackSlots = [];
+        const seenTimeKeys = new Set();
+        for (const staff of otherStaff) {
+          const res = await calculateStaffAvailableSlots(staff.id, date, durationHours);
+          for (const slot of (res.availableSlots || [])) {
+            const key = slot.timeSlot || slot.startTime;
+            if (!seenTimeKeys.has(key)) {
+              seenTimeKeys.add(key);
+              fallbackSlots.push({
+                ...slot,
+                assignedStaffId: staff.id,
+              });
+            }
+          }
+        }
+        if (fallbackSlots.length > 0) {
+          fallbackSlots.sort((a, b) => (a.startTime || '').localeCompare(b.startTime || ''));
+          availabilityResult = {
+            success: true,
+            targetDate: date,
+            availableSlots: fallbackSlots,
+            fallbackApplied: true,
+          };
+        } else {
+          availabilityResult = {
+            success: false,
+            reason: 'No maintenance contractors are available on this date. Please select another date.',
+            message: 'No maintenance contractors are available on this date. Please select another date.',
+            availableSlots: [],
+          };
+        }
       }
     } else {
       // Rule 1 & Rule 3: Multiple eligible contractors (or all contractors) - individual booking

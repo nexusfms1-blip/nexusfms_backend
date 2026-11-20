@@ -3,6 +3,7 @@ const notificationService = require('../services/notification.service');
 const { uploadMediaFile } = require('../services/cloudinary.service');
 const { dispatchN8NWebhook, getAdminAndOfficeRecipientEmail } = require('../services/webhook.service');
 const { syncWorkOrderToAsana } = require('../services/asana.service');
+const { isStaffAssignedToJob } = require('../utils/staffId');
 
 
 // Helper to resolve staff profile ID from logged in user ID
@@ -240,13 +241,7 @@ const getMyAssignedJobById = async (req, res, next) => {
     const job = rows[0];
 
     // Strict Ownership Enforcement: Maintenance Staff can ONLY view their assigned job
-    let isAssigned = (job.assigned_staff_id === staffProfileId);
-    if (!isAssigned && job.assigned_staff_ids) {
-      const ids = typeof job.assigned_staff_ids === 'string' ? JSON.parse(job.assigned_staff_ids) : job.assigned_staff_ids;
-      if (Array.isArray(ids) && ids.includes(staffProfileId)) {
-        isAssigned = true;
-      }
-    }
+    let isAssigned = isStaffAssignedToJob(staffProfileId, job.assigned_staff_id, job.assigned_staff_ids);
     if (req.user.role === 'MAINTENANCE_STAFF' && !isAssigned) {
       return res.status(403).json({
         success: false,
@@ -326,13 +321,7 @@ const submitWorkReport = async (req, res, next) => {
     const job = jobRows[0];
 
     // Strict Ownership Check
-    let isAssigned = (job.assigned_staff_id === staffProfileId);
-    if (!isAssigned && job.assigned_staff_ids) {
-      const ids = typeof job.assigned_staff_ids === 'string' ? JSON.parse(job.assigned_staff_ids) : job.assigned_staff_ids;
-      if (Array.isArray(ids) && ids.includes(staffProfileId)) {
-        isAssigned = true;
-      }
-    }
+    let isAssigned = isStaffAssignedToJob(staffProfileId, job.assigned_staff_id, job.assigned_staff_ids);
     if (req.user.role === 'MAINTENANCE_STAFF' && !isAssigned) {
       return res.status(403).json({
         success: false,
@@ -402,13 +391,7 @@ const uploadCompletionPhotos = async (req, res, next) => {
     const job = jobRows[0];
 
     // Strict Ownership Check
-    let isAssigned = (job.assigned_staff_id === staffProfileId);
-    if (!isAssigned && job.assigned_staff_ids) {
-      const ids = typeof job.assigned_staff_ids === 'string' ? JSON.parse(job.assigned_staff_ids) : job.assigned_staff_ids;
-      if (Array.isArray(ids) && ids.includes(staffProfileId)) {
-        isAssigned = true;
-      }
-    }
+    let isAssigned = isStaffAssignedToJob(staffProfileId, job.assigned_staff_id, job.assigned_staff_ids);
     if (req.user.role === 'MAINTENANCE_STAFF' && !isAssigned) {
       return res.status(403).json({
         success: false,
@@ -518,13 +501,7 @@ const markJobComplete = async (req, res, next) => {
     const job = jobRows[0];
 
     // Strict Ownership Check
-    let isAssigned = (job.assigned_staff_id === staffProfileId);
-    if (!isAssigned && job.assigned_staff_ids) {
-      const ids = typeof job.assigned_staff_ids === 'string' ? JSON.parse(job.assigned_staff_ids) : job.assigned_staff_ids;
-      if (Array.isArray(ids) && ids.includes(staffProfileId)) {
-        isAssigned = true;
-      }
-    }
+    let isAssigned = isStaffAssignedToJob(staffProfileId, job.assigned_staff_id, job.assigned_staff_ids);
     if (req.user.role === 'MAINTENANCE_STAFF' && !isAssigned) {
       return res.status(403).json({
         success: false,
@@ -545,13 +522,17 @@ const markJobComplete = async (req, res, next) => {
       });
     }
 
-    // Verify at least one Completion Proof Photo has been uploaded prior to completion
+    // Verify at least one Completion Proof Photo has been uploaded prior to completion.
+    // Checks both staff_completion_media (normal "After Photo" section) AND customer_media_uploads
+    // (e.g. a photo attached via the wrong section) so a misplaced-but-genuine upload isn't blocked.
     const [photoRows] = await pool.query(
-      'SELECT COUNT(*) as photoCount FROM staff_completion_media WHERE work_order_id = ?',
-      [id]
+      `SELECT id FROM staff_completion_media WHERE work_order_id = ?
+       UNION
+       SELECT id FROM customer_media_uploads WHERE work_order_id = ? AND media_type IN ('PHOTO', 'VIDEO')`,
+      [id, id]
     );
 
-    if (photoRows[0].photoCount === 0) {
+    if (photoRows.length === 0) {
       return res.status(400).json({
         success: false,
         message: 'Validation Error: At least one completion proof photo must be uploaded before completing the job.',
@@ -802,13 +783,7 @@ const getJobCompletionEvidence = async (req, res, next) => {
     const job = jobRows[0];
 
     // Staff Authorization Check: Maintenance Staff can ONLY view evidence for their own assigned job
-    let isAssigned = (job.assigned_staff_id === staffProfileId);
-    if (!isAssigned && job.assigned_staff_ids) {
-      const ids = typeof job.assigned_staff_ids === 'string' ? JSON.parse(job.assigned_staff_ids) : job.assigned_staff_ids;
-      if (Array.isArray(ids) && ids.includes(staffProfileId)) {
-        isAssigned = true;
-      }
-    }
+    let isAssigned = isStaffAssignedToJob(staffProfileId, job.assigned_staff_id, job.assigned_staff_ids);
     if (req.user.role === 'MAINTENANCE_STAFF' && !isAssigned) {
       return res.status(403).json({
         success: false,
@@ -936,12 +911,20 @@ const completeJobAtomic = async (req, res, next) => {
       }
     }
 
-    // Enforce mandatory after-photo upload
+    // Enforce mandatory after-photo upload (accepts new uploads or previously uploaded evidence photos)
     const afterPhotoFiles = req.files && req.files['afterPhotos'] ? req.files['afterPhotos'] : [];
     if (afterPhotoFiles.length === 0) {
-      if (req.files) Object.values(req.files).flat().forEach(f => require('fs').unlink(f.path, () => {}));
-      connection.release();
-      return res.status(400).json({ success: false, message: 'Validation Error: At least one after-photo is required to complete the job.' });
+      const [existingPhotos] = await pool.query(
+        `SELECT id FROM customer_media_uploads WHERE work_order_id = ?
+         UNION
+         SELECT id FROM staff_completion_media WHERE work_order_id = ?`,
+        [id, id]
+      );
+      if (existingPhotos.length === 0) {
+        if (req.files) Object.values(req.files).flat().forEach(f => require('fs').unlink(f.path, () => {}));
+        connection.release();
+        return res.status(400).json({ success: false, message: 'Validation Error: At least one after-photo is required to complete the job.' });
+      }
     }
 
     // Process & Upload Media Files first (outside DB transaction to prevent holding DB locks during slow network uploads)
@@ -991,14 +974,8 @@ const completeJobAtomic = async (req, res, next) => {
     const job = jobRows[0];
 
     // Strict Ownership Check
-    let isAssigned = (job.assigned_staff_id === staffProfileId);
-    if (!isAssigned && job.assigned_staff_ids) {
-      const ids = typeof job.assigned_staff_ids === 'string' ? JSON.parse(job.assigned_staff_ids) : job.assigned_staff_ids;
-      if (Array.isArray(ids) && ids.includes(staffProfileId)) {
-        isAssigned = true;
-      }
-    }
-    if (!isOfficeRole && job.assigned_staff_id !== staffProfileId && !isAssigned) {
+    let isAssigned = isStaffAssignedToJob(staffProfileId, job.assigned_staff_id, job.assigned_staff_ids);
+    if (!isOfficeRole && !isAssigned) {
       throw { status: 403, message: 'Forbidden. You can only complete your own assigned work order.' };
     }
 
@@ -1370,11 +1347,7 @@ async function updateCompletedJobEvidence(req, res, next) {
     const job = jobRows[0];
     if (job.pipeline_stage !== 'Completed Jobs') throw { status: 400, message: 'Job is not in Completed state.' };
 
-    let isOwner = (job.assigned_staff_id === staffProfileId);
-    if (!isOwner && job.assigned_staff_ids) {
-      const ids = typeof job.assigned_staff_ids === 'string' ? JSON.parse(job.assigned_staff_ids) : job.assigned_staff_ids;
-      if (Array.isArray(ids) && ids.includes(staffProfileId)) isOwner = true;
-    }
+    const isOwner = isStaffAssignedToJob(staffProfileId, job.assigned_staff_id, job.assigned_staff_ids);
     if (!isOwner) throw { status: 403, message: 'Forbidden. You can only edit your own completed job.' };
 
     // Update completion report if provided
@@ -1462,11 +1435,7 @@ async function deleteCompletionMedia(req, res, next) {
     const media = mediaRows[0];
 
     // Ownership check
-    let isOwner = (media.assigned_staff_id === staffProfileId);
-    if (!isOwner && media.assigned_staff_ids) {
-      const ids = typeof media.assigned_staff_ids === 'string' ? JSON.parse(media.assigned_staff_ids) : media.assigned_staff_ids;
-      if (Array.isArray(ids) && ids.includes(staffProfileId)) isOwner = true;
-    }
+    const isOwner = isStaffAssignedToJob(staffProfileId, media.assigned_staff_id, media.assigned_staff_ids);
 
     if (req.user.role !== 'OFFICE_ADMIN' && !isOwner) {
       return res.status(403).json({ success: false, message: 'Forbidden. You are not authorized to delete this media item.' });

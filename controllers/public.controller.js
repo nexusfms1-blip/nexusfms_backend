@@ -396,13 +396,24 @@ const submitPublicQuoteUpload = async (req, res, next) => {
   }
 };
 
-const { calculateStaffAvailableSlots, calculateMultiStaffAvailableSlots } = require('../services/availability.service');
+const { calculateStaffAvailableSlots, calculateMultiStaffAvailableSlots, timeToMinutes } = require('../services/availability.service');
+
+// Finds the candidate slot matching the tenant-submitted value by comparing clock-time (minutes),
+// not raw string equality — tolerates spacing/format differences between what the slots API
+// returned and what the client echoes back (e.g. "09:00-10:30" vs "09:00 - 10:30").
+const findMatchingSlot = (availableSlots, slotVal) => {
+  if (!Array.isArray(availableSlots) || !slotVal) return null;
+  const rawStart = String(slotVal).split('-')[0].trim();
+  const targetMin = timeToMinutes(rawStart);
+  return availableSlots.find(s => timeToMinutes(s.startTime) === targetMin) || null;
+};
 
 // @desc    Submit Resident Slot Booking Confirmation (NO LOGIN REQUIRED)
 // @route   POST /api/v1/public/booking/:token/confirm
 // @access  Public (No Auth Token Required)
 const submitPublicBooking = async (req, res, next) => {
   const connection = await pool.getConnection();
+  let bookingLockKey = null; // MySQL named lock key, released in every exit path below
   try {
     const { token } = req.params;
     const { booking_date, selectedDate, time_slot, selectedTimeSlot } = req.body;
@@ -519,10 +530,8 @@ const submitPublicBooking = async (req, res, next) => {
       // Find the first candidate who has this slot free
       for (const cId of candidateIds) {
         const avail = await calculateStaffAvailableSlots(cId, dateVal, durationHours, connection);
-        const free = avail.availableSlots?.some(s =>
-          s.timeSlot === slotVal || s.startTime === slotVal || (s.startTime && slotVal.startsWith(s.startTime))
-        );
-        if (free) {
+        const matched = findMatchingSlot(avail.availableSlots, slotVal);
+        if (matched) {
           assignedStaffId = cId;
           break;
         }
@@ -540,13 +549,9 @@ const submitPublicBooking = async (req, res, next) => {
 
     // Validate Slot Availability for assigned staff
     const availabilityResult = await calculateStaffAvailableSlots(assignedStaffId, dateVal, durationHours, connection);
-    const isSlotValid = availabilityResult.availableSlots?.some(s => 
-      s.timeSlot === slotVal || 
-      s.startTime === slotVal || 
-      (s.startTime && slotVal.startsWith(s.startTime))
-    );
+    const matchedSlot = findMatchingSlot(availabilityResult.availableSlots, slotVal);
 
-    if (!isSlotValid) {
+    if (!matchedSlot) {
       await connection.rollback();
       connection.release();
       return res.status(400).json({
@@ -555,15 +560,73 @@ const submitPublicBooking = async (req, res, next) => {
       });
     }
 
+    // Use the canonical "HH:mm - HH:mm" form so the stored value is always consistent,
+    // regardless of exactly how the client echoed the slot back.
+    const canonicalSlot = matchedSlot.timeSlot || slotVal;
+
+    // ── Hard anti-double-booking guard ──────────────────────────────────────
+    // A MySQL named lock serializes any concurrent booking-confirmations for the
+    // same technician/date/slot. The check below runs as a locking (FOR UPDATE)
+    // read, which — unlike the plain SELECT in calculateStaffAvailableSlots —
+    // always sees the latest committed row, so a slot another tenant grabbed a
+    // split-second earlier is reliably caught instead of both writes racing through.
+    const finalStaffIds = (requiresMultiple && assignedStaffIds.length > 1) ? assignedStaffIds : [assignedStaffId];
+    const staffIdsToGuard = [...new Set(finalStaffIds)].sort((a, b) => a - b);
+    const acquiredLockKeys = [];
+    for (const sId of staffIdsToGuard) {
+      const key = `booking_${sId}_${dateVal}_${canonicalSlot}`.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 64);
+      const [[lockRow]] = await connection.query('SELECT GET_LOCK(?, 10) as acquired', [key]);
+      if (lockRow?.acquired !== 1) {
+        for (const heldKey of acquiredLockKeys) {
+          await connection.query('SELECT RELEASE_LOCK(?)', [heldKey]).catch(() => {});
+        }
+        bookingLockKey = null;
+        await connection.rollback();
+        connection.release();
+        return res.status(409).json({
+          success: false,
+          message: 'Booking Rejected: This slot is currently being booked by someone else. Please try again in a moment.',
+        });
+      }
+      acquiredLockKeys.push(key);
+      bookingLockKey = acquiredLockKeys;
+    }
+
+    const staffConflictConditions = staffIdsToGuard
+      .map(() => '(assigned_staff_id = ? OR (assigned_staff_ids IS NOT NULL AND JSON_CONTAINS(assigned_staff_ids, CAST(? AS CHAR), "$")))')
+      .join(' OR ');
+    const staffConflictParams = staffIdsToGuard.flatMap(sId => [sId, sId]);
+
+    const [conflictRows] = await connection.query(
+      `SELECT id FROM work_orders
+       WHERE scheduled_date = ? AND scheduled_time_slot = ? AND id != ?
+         AND (pipeline_stage IS NULL OR pipeline_stage NOT IN ('Cancelled', 'Jobs Waiting Booking', 'Jobs Awaiting Booking', 'Waiting Job Booking'))
+         AND (${staffConflictConditions})
+       FOR UPDATE`,
+      [dateVal, canonicalSlot, workOrderId, ...staffConflictParams]
+    );
+
+    if (conflictRows.length > 0) {
+      for (const key of acquiredLockKeys) {
+        await connection.query('SELECT RELEASE_LOCK(?)', [key]).catch(() => {});
+      }
+      bookingLockKey = null;
+      await connection.rollback();
+      connection.release();
+      return res.status(409).json({
+        success: false,
+        message: 'Booking Rejected: This slot was just booked by someone else. Please choose another time slot.',
+      });
+    }
+
     if (requestId) {
       await connection.query(
         'UPDATE booking_requests SET booked_date = ?, booked_time_slot = ?, status = ?, booked_at = NOW() WHERE id = ?',
-        [dateVal, slotVal, 'BOOKED', requestId]
+        [dateVal, canonicalSlot, 'BOOKED', requestId]
       );
     }
 
     // Update work_orders scheduled date/time, assigned staff, and move stage to 'Jobs'
-    const finalStaffIds = (requiresMultiple && assignedStaffIds.length > 1) ? assignedStaffIds : [assignedStaffId];
     const assignedJson = JSON.stringify(finalStaffIds);
     await connection.query(
       `UPDATE work_orders SET 
@@ -573,7 +636,7 @@ const submitPublicBooking = async (req, res, next) => {
         assigned_staff_ids = ?,
         pipeline_stage = 'Jobs'
        WHERE id = ?`,
-      [dateVal, slotVal, assignedStaffId, assignedJson, workOrderId]
+      [dateVal, canonicalSlot, assignedStaffId, assignedJson, workOrderId]
     );
 
     const [woRows] = await connection.query(
@@ -583,6 +646,10 @@ const submitPublicBooking = async (req, res, next) => {
 
     // Commit DB changes before triggering external HTTP webhooks/notifications
     await connection.commit();
+    for (const key of acquiredLockKeys) {
+      await connection.query('SELECT RELEASE_LOCK(?)', [key]).catch(() => {});
+    }
+    bookingLockKey = null;
     connection.release();
 
     const jobTitle = woRows[0]?.title || 'Repair Job';
@@ -888,6 +955,11 @@ const submitPublicBooking = async (req, res, next) => {
       },
     });
   } catch (err) {
+    if (Array.isArray(bookingLockKey)) {
+      for (const key of bookingLockKey) {
+        await connection.query('SELECT RELEASE_LOCK(?)', [key]).catch(() => {});
+      }
+    }
     await connection.rollback().catch(() => {});
     connection.release();
     next(err);

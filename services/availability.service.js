@@ -25,6 +25,26 @@ const getDayAbbreviation = (dateStr) => {
   return days[dateObj.getDay()];
 };
 
+// Robust helper to parse working days safely, handling any nested stringification or character arrays
+const parseWorkingDays = (raw) => {
+  const validDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  let curr = raw;
+  let iterations = 0;
+  while (typeof curr === 'string' && iterations < 5) {
+    try {
+      curr = JSON.parse(curr);
+      iterations++;
+    } catch {
+      break;
+    }
+  }
+  if (Array.isArray(curr)) {
+    const valid = curr.filter(d => typeof d === 'string' && validDays.includes(d.trim()));
+    if (valid.length > 0) return valid;
+  }
+  return ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+};
+
 /**
  * Calculate available booking slots for a technician on a specific date and duration
  * @param {number} staffProfileId 
@@ -56,17 +76,7 @@ const calculateStaffAvailableSlots = async (staffProfileId, targetDate, duration
   const staff = staffRows[0];
   const dayAbbrev = getDayAbbreviation(targetDate);
   
-  let workingDays = staff.working_days_json;
-  if (typeof workingDays === 'string') {
-    try {
-      workingDays = JSON.parse(workingDays);
-    } catch {
-      workingDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
-    }
-  }
-  if (!Array.isArray(workingDays)) {
-    workingDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
-  }
+  const workingDays = parseWorkingDays(staff.working_days_json);
 
   // Check Working Day Requirement
   if (!workingDays.includes(dayAbbrev)) {
@@ -301,15 +311,7 @@ const calculateMultiStaffAvailableSlots = async (
   const cleanPrefId = preferredStaffId ? parseInt(String(preferredStaffId).replace(/^(stf-|usr-)/, ''), 10) : null;
 
   const rankedStaff = allStaffRows.map(staff => {
-    let days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
-    if (staff.working_days_json) {
-      try {
-        days = typeof staff.working_days_json === 'string' ? JSON.parse(staff.working_days_json) : staff.working_days_json;
-      } catch {
-        days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
-      }
-    }
-    if (!Array.isArray(days)) days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+    const days = parseWorkingDays(staff.working_days_json);
 
     let unavail = staff.unavailable_dates_json;
     if (typeof unavail === 'string') {
