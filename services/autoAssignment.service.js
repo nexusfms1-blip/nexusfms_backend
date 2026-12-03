@@ -21,25 +21,6 @@ const isAutoAssignmentEnabled = () => {
   return process.env.ENABLE_AUTO_ASSIGNMENT !== 'false';
 };
 
-const parseWorkingDays = (raw) => {
-  const validDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  let curr = raw;
-  let iterations = 0;
-  while (typeof curr === 'string' && iterations < 5) {
-    try {
-      curr = JSON.parse(curr);
-      iterations++;
-    } catch {
-      break;
-    }
-  }
-  if (Array.isArray(curr)) {
-    const valid = curr.filter(d => typeof d === 'string' && validDays.includes(d.trim()));
-    if (valid.length > 0) return valid;
-  }
-  return ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
-};
-
 /**
  * Automatically evaluates and assigns the best technician to a work order.
  *
@@ -137,7 +118,18 @@ const autoAssignTechnician = async (workOrderId, connection = null) => {
       }
 
       // Check working days
-      const days = parseWorkingDays(tech.working_days_json);
+      let days = tech.working_days_json;
+      if (typeof days === 'string') {
+        try {
+          days = JSON.parse(days);
+        } catch {
+          days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+        }
+      }
+      if (!Array.isArray(days)) {
+        days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+      }
+
       return days.includes(dayAbbrev);
     });
 

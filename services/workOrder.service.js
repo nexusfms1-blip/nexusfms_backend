@@ -5,6 +5,12 @@ const QuoteRequestService = require('./quoteRequest.service');
 const BookingRequestService = require('./bookingRequest.service');
 const { isUKMobile, isUKLandline, canReceiveSMS } = require('../utils/phoneNormalizer');
 const { normalizeStaffId } = require('../utils/staffId');
+const {
+  normalizeJobTasks,
+  tasksToDescription,
+  normalizeContactPhones,
+  parseJsonArray,
+} = require('../utils/workOrderExtras');
 
 const MANAGER_AGENCY_DOMAINS = [
   'jlgroup.uk',
@@ -74,6 +80,8 @@ const createWorkOrderEntity = async (data, user = null, dbConnection = null) => 
     contact_email, email, contactEmail,
     property_address, address,
     description,
+    job_tasks, jobTasks,
+    contact_phones, contactPhones,
     duration_hours, durationHours,
     assigned_staff_id, assignedStaffId,
     manager_name, managerName,
@@ -102,7 +110,18 @@ const createWorkOrderEntity = async (data, user = null, dbConnection = null) => 
   let resAddress = (property_address || address || '').trim();
   let resEmail = (contact_email || email || contactEmail || '').trim() || null;
 
-  const jobDesc = (description || '').trim() || null;
+  const normalizedTasks = normalizeJobTasks(job_tasks !== undefined ? job_tasks : jobTasks);
+  const derivedDesc = tasksToDescription(normalizedTasks);
+  const jobDesc = (description || '').trim() || derivedDesc || null;
+  const jobTasksJson = normalizedTasks.length > 0 ? JSON.stringify(normalizedTasks) : null;
+
+  let normalizedPhones = normalizeContactPhones(
+    contact_phones !== undefined ? contact_phones : contactPhones,
+    resPhone
+  );
+  if (normalizedPhones.primaryPhone) {
+    resPhone = normalizedPhones.primaryPhone;
+  }
   const origSenderEmail = (original_sender_email || '').trim() || null;
   const initialMgrEmail = (actual_manager_email || manager_email || '').trim() || null;
 
@@ -169,7 +188,14 @@ const createWorkOrderEntity = async (data, user = null, dbConnection = null) => 
       const resObj = resRows[0];
       resId = resObj.id;
       if (!resName || resName === 'Resident (Awaiting Details)') resName = resObj.full_name;
-      resPhone = resObj.phone;
+      if (!resPhone) resPhone = resObj.phone;
+      const mergedFromResident = [
+        ...normalizedPhones.contactPhones,
+        ...(resObj.phone ? [{ name: resObj.full_name || '', phone: resObj.phone }] : []),
+        ...parseJsonArray(resObj.additional_phones),
+      ];
+      normalizedPhones = normalizeContactPhones(mergedFromResident, resPhone);
+      if (normalizedPhones.primaryPhone) resPhone = normalizedPhones.primaryPhone;
       resAddress = resObj.address;
       if (resObj.email && !isManagerEmail(resObj.email, origSenderEmail, actualMgrEmail)) {
         resEmail = resObj.email;
@@ -239,18 +265,22 @@ const createWorkOrderEntity = async (data, user = null, dbConnection = null) => 
   const secureToken = `tok_${crypto.randomBytes(32).toString('hex')}`;
   const woRef = (work_order_reference || workOrderReference || reference || '').trim() || null;
 
+  const contactPhonesJson = normalizedPhones.contactPhones.length > 0
+    ? JSON.stringify(normalizedPhones.contactPhones)
+    : null;
+
   const [result] = await db.query(
     `INSERT INTO work_orders (
-      job_number, title, resident_id, resident_name, contact_phone, contact_email,
-      property_address, description, duration_hours, pipeline_stage,
+      job_number, title, resident_id, resident_name, contact_phone, contact_phones, contact_email,
+      property_address, description, job_tasks, duration_hours, pipeline_stage,
       assigned_staff_id, assigned_staff_ids, priority, latitude, longitude,
       manager_name, quote_amount, scheduled_date,
       scheduled_time_slot, secure_token, created_by, manager_email,
       external_reference_id, original_sender_email, work_order_reference
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
-      jobNumber, jobTitle, resId, resName, resPhone, resEmail,
-      resAddress, jobDesc, hours, stage,
+      jobNumber, jobTitle, resId, resName, resPhone, contactPhonesJson, resEmail,
+      resAddress, jobDesc, jobTasksJson, hours, stage,
       rawStaffId, staffIdsJson, jobPriority, mockLat, mockLng,
       mgrName, quoteVal, schedDate,
       schedSlot, secureToken, creatorUserId, actualMgrEmail,
@@ -267,6 +297,7 @@ const createWorkOrderEntity = async (data, user = null, dbConnection = null) => 
       (SELECT SUM(total_cost) FROM job_material_costs jmc WHERE jmc.work_order_id = w.id) AS total_material_cost,
       r.full_name as live_resident_name,
       r.phone as live_contact_phone,
+      r.additional_phones as live_additional_phones,
       r.email as live_contact_email,
       r.address as live_property_address,
       u.full_name as staff_name,
@@ -295,7 +326,10 @@ const createWorkOrderEntity = async (data, user = null, dbConnection = null) => 
   // 1. Stage is 'Quotes'
   // 2. Resident is NOT the property manager
   // 3. Resident phone can receive SMS and is NOT a corporate landline (e.g. 01902... or 0121...)
-  const canSendTenantSMS = !isResNameManager && !isResPhoneLandline && canReceiveSMS(resPhone);
+  const anyMobileCanSMS = normalizedPhones.contactPhones.some(
+    (entry) => !isUKLandline(entry.phone) && canReceiveSMS(entry.phone)
+  );
+  const canSendTenantSMS = !isResNameManager && (anyMobileCanSMS || (!isResPhoneLandline && canReceiveSMS(resPhone)));
   const shouldTriggerPhotoRequest = (stage === 'Quotes') && canSendTenantSMS;
   if (stage === 'Quotes' && !canSendTenantSMS) {
     console.warn(`[workOrderService] ⚠️ Auto photo request SMS suppressed for Job #${jobNumber}: resName='${resName}', resPhone='${resPhone}' (isManager=${isResNameManager}, isLandline=${isResPhoneLandline}). Waiting for admin to add tenant mobile.`);

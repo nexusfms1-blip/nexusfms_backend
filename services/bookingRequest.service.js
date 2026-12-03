@@ -2,15 +2,17 @@ const { pool } = require('../config/db');
 const crypto = require('crypto');
 const NotificationService = require('./notification.service');
 const { isUKMobile, isUKLandline, canReceiveSMS } = require('../utils/phoneNormalizer');
+const { collectSmsRecipients } = require('../utils/workOrderExtras');
 
 const triggerAutoBookingRequest = async (workOrderId, force = false) => {
   try {
     // 1. Fetch Work Order and resident info
     const [jobRows] = await pool.query(
       `SELECT 
-        w.id, w.job_number, w.title, w.resident_name, w.contact_phone, w.contact_email, w.property_address,
-        w.manager_email, w.tenant_contacted_at,
-        r.full_name as live_resident_name, r.email as live_resident_email, r.phone as live_resident_phone 
+        w.id, w.job_number, w.title, w.resident_name, w.contact_phone, w.contact_phones, w.contact_email, w.property_address,
+        w.manager_email, w.manager_name, w.tenant_contacted_at,
+        r.full_name as live_resident_name, r.email as live_resident_email, r.phone as live_resident_phone,
+        r.phone as live_contact_phone, r.additional_phones as live_additional_phones 
        FROM work_orders w
        LEFT JOIN residents r ON w.resident_id = r.id
        WHERE w.id = ?`,
@@ -82,16 +84,17 @@ const triggerAutoBookingRequest = async (workOrderId, force = false) => {
     // 2. residentPhone cannot receive SMS
     // 3. residentName is equal to the manager's name (e.g. Danielle Wheeler)
     const isLandline = isUKLandline(residentPhone);
-    const canSms = canReceiveSMS(residentPhone);
+    const recipientPhones = collectSmsRecipients(job);
     const isManager = residentName && job.manager_name && residentName.toLowerCase().trim() === job.manager_name.toLowerCase().trim();
 
-    if (isLandline || !canSms || isManager) {
+    if (recipientPhones.length === 0 || isManager) {
       console.warn(`[BookingRequestService] ⚠️ SMS booking request suppressed for Job #${workOrderId}: residentPhone='${residentPhone}' (landline=${isLandline}), residentName='${residentName}' (isManager=${isManager}). Waiting for tenant mobile.`);
       return {
         success: true,
         token,
         bookingLink,
         residentPhone,
+        recipientPhones: [],
         residentEmail,
         smsSkipped: true,
         reason: isLandline ? 'Landline detected' : isManager ? 'Matches manager' : 'Cannot receive SMS'
@@ -99,34 +102,35 @@ const triggerAutoBookingRequest = async (workOrderId, force = false) => {
     }
 
     const dispatcher = require('./notification.service');
-    
-    await dispatcher.dispatch({
-      recipientUserId: null,
-      recipientRole: 'TENANT',
-      type: 'BOOKING_REQUEST',
-      title: 'Please Book Your Maintenance Appointment',
-      messageTemplate: `Hi {{resident_name}},\n\nPlease book an appointment for your maintenance job using the secure link below:\n{{bookingLink}}\n\nOur team will review your selected appointment.`,
-      structuredData: {
-        resident_name: residentName,
-        residentName,
-        title: job.title,
-        jobNumber: job.job_number,
-        propertyAddress,
-        bookingLink,
+    for (const targetPhone of recipientPhones) {
+      await dispatcher.dispatch({
+        recipientUserId: null,
+        recipientRole: 'TENANT',
+        type: 'BOOKING_REQUEST',
+        title: 'Please Book Your Maintenance Appointment',
+        messageTemplate: `Hi {{resident_name}},\n\nPlease book an appointment for your maintenance job using the secure link below:\n{{bookingLink}}\n\nOur team will review your selected appointment.`,
+        structuredData: {
+          resident_name: residentName,
+          residentName,
+          title: job.title,
+          jobNumber: job.job_number,
+          propertyAddress,
+          bookingLink,
+          actionUrl: bookingLink,
+          secure_token: token,
+          secureToken: token
+        },
         actionUrl: bookingLink,
-        secure_token: token,
-        secureToken: token
-      },
-      actionUrl: bookingLink,
-      relatedEntityType: 'work_orders',
-      relatedEntityId: workOrderId,
-      channels: ['SMS'],
-      contactEmail: null,
-      contactPhone: residentPhone,
-      propertyAddress
-    });
-    
-    console.log(`[BookingRequestService] Auto booking request generated for Job #${workOrderId} to ${residentPhone || 'N/A'}`);
+        relatedEntityType: 'work_orders',
+        relatedEntityId: workOrderId,
+        channels: ['SMS'],
+        contactEmail: null,
+        contactPhone: targetPhone,
+        propertyAddress
+      });
+    }
+
+    console.log(`[BookingRequestService] Auto booking request generated for Job #${workOrderId} to ${recipientPhones.join(', ')}`);
 
         // Set tenant_contacted_at if not already recorded
     await pool.query(
@@ -138,7 +142,8 @@ const triggerAutoBookingRequest = async (workOrderId, force = false) => {
       success: true,
       token,
       bookingLink,
-      residentPhone,
+      residentPhone: recipientPhones[0] || residentPhone,
+      recipientPhones,
       residentEmail
     };
 

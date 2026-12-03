@@ -1,5 +1,11 @@
 const crypto = require('crypto');
 const { pool } = require('../config/db');
+const {
+  normalizeJobTasks,
+  tasksToDescription,
+  normalizeContactPhones,
+  parseJsonArray,
+} = require('../utils/workOrderExtras');
 
 // @desc    Get all booking requests/links
 // @route   GET /api/v1/booking-links
@@ -20,9 +26,13 @@ const getBookingRequests = async (req, res, next) => {
         b.booked_at as bookedAt,
         b.created_at as createdAt,
         w.resident_name as tenantName,
+        w.contact_phone as contactPhone,
+        w.contact_phones as rawContactPhones,
         w.property_address as address,
         w.description as description,
+        w.job_tasks as rawJobTasks,
         w.resident_id as tenantId,
+        r.additional_phones as rawLiveAdditionalPhones,
         w.manager_name as managerName,
         w.manager_email as managerEmail,
         w.original_sender_email as originalSenderEmail,
@@ -38,12 +48,32 @@ const getBookingRequests = async (req, res, next) => {
         END as bookingDetails
       FROM booking_requests b
       JOIN work_orders w ON b.work_order_id = w.id
+      LEFT JOIN residents r ON w.resident_id = r.id
       LEFT JOIN staff_profiles sp ON (w.assigned_staff_id = sp.id OR b.assignment_preference_staff_id = sp.id)
       LEFT JOIN users u ON sp.user_id = u.id
       ORDER BY b.created_at DESC
     `);
 
-    res.status(200).json(rows);
+    const formatted = rows.map((row) => {
+      const mergedPhones = normalizeContactPhones(
+        [
+          ...parseJsonArray(row.rawContactPhones),
+          ...(row.contactPhone ? [row.contactPhone] : []),
+          ...parseJsonArray(row.rawLiveAdditionalPhones),
+        ],
+        row.contactPhone || ''
+      );
+      const jobTasks = normalizeJobTasks(row.rawJobTasks);
+      const { rawContactPhones, rawJobTasks, rawLiveAdditionalPhones, ...rest } = row;
+      return {
+        ...rest,
+        contactPhone: mergedPhones.primaryPhone || row.contactPhone || '',
+        contactPhones: mergedPhones.contactPhones,
+        jobTasks,
+      };
+    });
+
+    res.status(200).json(formatted);
   } catch (err) {
     next(err);
   }
@@ -58,6 +88,8 @@ const generateBookingLink = async (req, res, next) => {
     const {
       tenantId,
       description,
+      jobTasks, job_tasks,
+      contactPhones, contact_phones,
       durationHours,
       assignmentPreference,
       earliestDate,
@@ -69,7 +101,10 @@ const generateBookingLink = async (req, res, next) => {
       manager_name,
     } = req.body;
 
-    if (!tenantId || !description) {
+    const normalizedTasks = normalizeJobTasks(job_tasks !== undefined ? job_tasks : jobTasks);
+    const effectiveDescription = (description || '').trim() || tasksToDescription(normalizedTasks);
+
+    if (!tenantId || !effectiveDescription) {
       connection.release();
       return res.status(400).json({
         success: false,
@@ -105,24 +140,38 @@ const generateBookingLink = async (req, res, next) => {
     const resolvedManagerEmail = (managerEmail || manager_email || (req.user ? req.user.email : null) || '').trim() || null;
     const resolvedManagerName = (managerName || manager_name || (req.user ? req.user.full_name : null) || '').trim() || null;
 
+    const mergedPhones = normalizeContactPhones(
+      [
+        ...(resident.phone ? [{ name: resident.full_name || '', phone: resident.phone }] : []),
+        ...parseJsonArray(resident.additional_phones),
+        ...parseJsonArray(contact_phones !== undefined ? contact_phones : contactPhones),
+      ],
+      resident.phone || ''
+    );
+    const primaryPhone = mergedPhones.primaryPhone || resident.phone;
+    const contactPhonesJson = mergedPhones.contactPhones.length > 0 ? JSON.stringify(mergedPhones.contactPhones) : null;
+    const jobTasksJson = normalizedTasks.length > 0 ? JSON.stringify(normalizedTasks) : null;
+
     await connection.beginTransaction();
 
     // 3. Create work order
     const [jobResult] = await connection.query(
       `INSERT INTO work_orders (
-        job_number, title, resident_id, resident_name, contact_phone, contact_email,
-        property_address, description, duration_hours, pipeline_stage,
+        job_number, title, resident_id, resident_name, contact_phone, contact_phones, contact_email,
+        property_address, description, job_tasks, duration_hours, pipeline_stage,
         assigned_staff_id, secure_token, created_by, manager_name, manager_email, original_sender_email
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         jobNumber,
-        description,
+        effectiveDescription,
         resident.id,
         resident.full_name,
-        resident.phone,
+        primaryPhone,
+        contactPhonesJson,
         resident.email,
         resident.address,
-        description,
+        effectiveDescription,
+        jobTasksJson,
         parseFloat(durationHours || 1.5),
         'Jobs Waiting Booking',
         staffPrefId,
@@ -165,8 +214,11 @@ const generateBookingLink = async (req, res, next) => {
       secureToken,
       tenantId: resident.id,
       tenantName,
+      contactPhone: primaryPhone,
+      contactPhones: mergedPhones.contactPhones,
       address,
-      description,
+      description: effectiveDescription,
+      jobTasks: normalizedTasks,
       durationHours: parseFloat(durationHours || 1.5),
       assignmentPreference: assignmentPreference || 'ANY',
       earliestDate: earliestDate || null,
@@ -176,15 +228,16 @@ const generateBookingLink = async (req, res, next) => {
       createdAt: new Date().toISOString().split('T')[0]
     };
 
-    const smsMessage = `Hi ${tenantName}, please select a convenient time for your maintenance request "${description}" here: ${publicUrl}`;
-    const emailMessage = `Dear ${tenantName},\n\nTo schedule your maintenance visit at ${address}, please select a convenient time slot using the link below:\n\nJob: ${description}\nDuration: ${durationHours} hours\n\nBooking Link:\n${publicUrl}\n\nThank you,\nAP Maintenance Team`;
+    const smsMessage = `Hi ${tenantName}, please select a convenient time for your maintenance request "${effectiveDescription}" here: ${publicUrl}`;
+    const emailMessage = `Dear ${tenantName},\n\nTo schedule your maintenance visit at ${address}, please select a convenient time slot using the link below:\n\nJob: ${effectiveDescription}\nDuration: ${durationHours} hours\n\nBooking Link:\n${publicUrl}\n\nThank you,\nAP Maintenance Team`;
 
     res.status(201).json({
       success: true,
       bookingRequest: bookingReqObj,
       publicUrl,
       smsMessage,
-      emailMessage
+      emailMessage,
+      contactPhones: mergedPhones.contactPhones,
     });
   } catch (err) {
     await connection.rollback();

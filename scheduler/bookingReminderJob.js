@@ -1,6 +1,7 @@
 const { pool } = require('../config/db');
 const NotificationService = require('../services/notification.service');
 const BookingRequestService = require('../services/bookingRequest.service');
+const { collectSmsRecipients } = require('../utils/workOrderExtras');
 
 const MAX_REMINDERS = parseInt(process.env.BOOKING_MAX_REMINDERS || '14', 10);
 const REMINDER_INTERVAL_HOURS = parseInt(process.env.BOOKING_REMINDER_INTERVAL_HOURS || '24', 10); // 24 hours (1 day daily reminder)
@@ -34,8 +35,8 @@ const runBookingReminderJob = async () => {
     // We do not use FOR UPDATE on the initial bulk SELECT to avoid locking the entire table unnecessarily
     const [pendingRequests] = await pool.query(
       `SELECT br.id, br.work_order_id, br.status, br.last_reminder_at, br.reminder_count, br.created_at, br.secure_token,
-              w.title, w.resident_name as fallback_resident_name, w.contact_phone as fallback_resident_phone, w.contact_email as fallback_resident_email,
-              r.id as resident_id, r.full_name as resident_name, r.email as resident_email, r.phone as resident_phone
+              w.title, w.resident_name as fallback_resident_name, w.contact_phone as fallback_resident_phone, w.contact_phones, w.contact_email as fallback_resident_email,
+              r.id as resident_id, r.full_name as resident_name, r.email as resident_email, r.phone as resident_phone, r.additional_phones as live_additional_phones
        FROM booking_requests br
        JOIN work_orders w ON br.work_order_id = w.id
        LEFT JOIN residents r ON w.resident_id = r.id
@@ -100,9 +101,15 @@ const runBookingReminderJob = async () => {
             
             const resName = req.resident_name || req.fallback_resident_name || 'Resident';
             const resPhone = req.resident_phone || req.fallback_resident_phone || null;
-            const resEmail = req.resident_email || req.fallback_resident_email || null;
+            const targetPhones = collectSmsRecipients({
+              contact_phone: req.fallback_resident_phone,
+              contact_phones: req.contact_phones,
+              live_contact_phone: req.resident_phone,
+              live_additional_phones: req.live_additional_phones,
+            });
+            const dispatchTargets = targetPhones.length > 0 ? targetPhones : (resPhone ? [resPhone] : []);
 
-            if (resPhone || req.resident_id) {
+            for (const targetPhone of dispatchTargets) {
                await dispatcher.dispatch({
                  recipientUserId: req.resident_id || null,
                  recipientRole: 'TENANT',
@@ -119,7 +126,7 @@ const runBookingReminderJob = async () => {
                  relatedEntityId: req.work_order_id,
                  channels: ['SMS'],
                  contactEmail: null,
-                 contactPhone: resPhone,
+                 contactPhone: targetPhone,
                  connection // Pass transaction
                });
             }

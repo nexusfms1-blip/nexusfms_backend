@@ -2,15 +2,17 @@ const { pool } = require('../config/db');
 const crypto = require('crypto');
 const NotificationService = require('./notification.service');
 const { isUKMobile, isUKLandline, canReceiveSMS } = require('../utils/phoneNormalizer');
+const { collectSmsRecipients } = require('../utils/workOrderExtras');
 
 const triggerAutoPhotoRequest = async (workOrderId) => {
   try {
     // 1. Fetch Work Order and resident info (fallback to work_orders columns if residents table has null or unlinked)
     const [jobRows] = await pool.query(
       `SELECT 
-        w.id, w.job_number, w.title, w.resident_name, w.contact_phone, w.contact_email, w.property_address,
-        w.manager_email,
-        r.full_name as live_resident_name, r.email as live_resident_email, r.phone as live_resident_phone 
+        w.id, w.job_number, w.title, w.resident_name, w.contact_phone, w.contact_phones, w.contact_email, w.property_address,
+        w.manager_email, w.manager_name,
+        r.full_name as live_resident_name, r.email as live_resident_email, r.phone as live_resident_phone,
+        r.phone as live_contact_phone, r.additional_phones as live_additional_phones 
        FROM work_orders w
        LEFT JOIN residents r ON w.resident_id = r.id
        WHERE w.id = ?`,
@@ -67,10 +69,10 @@ const triggerAutoPhotoRequest = async (workOrderId) => {
     // 2. residentPhone cannot receive SMS
     // 3. residentName is equal to the manager's name (e.g. Danielle Wheeler)
     const isLandline = isUKLandline(residentPhone);
-    const canSms = canReceiveSMS(residentPhone);
+    const recipientPhones = collectSmsRecipients(job);
     const isManager = residentName && job.manager_name && residentName.toLowerCase().trim() === job.manager_name.toLowerCase().trim();
 
-    if (isLandline || !canSms || isManager) {
+    if (recipientPhones.length === 0 || isManager) {
       console.warn(`[triggerAutoPhotoRequest] ⚠️ SMS photo request suppressed for Work Order #${workOrderId}: residentPhone='${residentPhone}' (landline=${isLandline}), residentName='${residentName}' (isManager=${isManager}). Tenant mobile required.`);
       return;
     }
@@ -79,40 +81,42 @@ const triggerAutoPhotoRequest = async (workOrderId) => {
     
     const messageTemplate = `Hi {{resident_name}},\n\nWe require photos/details to prepare the quote for your maintenance request "${job.title || 'Maintenance Work'}".\n\nPlease use the link below to upload photos:\n{{uploadLink}}\n\nThank you,\nNexus Maintenance Team`;
 
-    await dispatcher.dispatch({
-      recipientUserId: null,
-      recipientRole: 'TENANT',
-      type: 'QUOTE_PHOTO_REQUEST',
-      title: 'Photos Required for Your Maintenance Quote',
-      messageTemplate,
-      name: residentName,
-      residentName: residentName,
-      recipientName: residentName,
-      structuredData: {
+    for (const targetPhone of recipientPhones) {
+      await dispatcher.dispatch({
+        recipientUserId: null,
+        recipientRole: 'TENANT',
+        type: 'QUOTE_PHOTO_REQUEST',
+        title: 'Photos Required for Your Maintenance Quote',
+        messageTemplate,
         name: residentName,
-        resident_name: residentName,
         residentName: residentName,
         recipientName: residentName,
-        title: job.title,
-        jobNumber: job.job_number,
-        propertyAddress,
-        uploadLink,
+        structuredData: {
+          name: residentName,
+          resident_name: residentName,
+          residentName: residentName,
+          recipientName: residentName,
+          title: job.title,
+          jobNumber: job.job_number,
+          propertyAddress,
+          uploadLink,
+          actionUrl: uploadLink,
+          secure_token: finalToken,
+          secureToken: finalToken
+        },
         actionUrl: uploadLink,
-        secure_token: finalToken,
-        secureToken: finalToken
-      },
-      actionUrl: uploadLink,
-      relatedEntityType: 'work_orders',
-      relatedEntityId: workOrderId,
-      // FIX (BUG #1): Pehle channels: ['EMAIL', 'SMS'] tha jo galat tha.
-      // Photo request SIRF Tenant ke PHONE NUMBER par SMS ke zariye jaani chahiye.
-      // Email channel isliye HATA diya - kyunki contact_email mein Property Manager
-      // ka email bhi ho sakta hai, aur unhe 'Photos Required' message NAHI jaana chahiye.
-      channels: ['SMS'],
-      contactEmail: null,       // Email bilkul nahi bhejna - intentional
-      contactPhone: residentPhone,
-      propertyAddress
-    });
+        relatedEntityType: 'work_orders',
+        relatedEntityId: workOrderId,
+        // FIX (BUG #1): Pehle channels: ['EMAIL', 'SMS'] tha jo galat tha.
+        // Photo request SIRF Tenant ke PHONE NUMBER par SMS ke zariye jaani chahiye.
+        // Email channel isliye HATA diya - kyunki contact_email mein Property Manager
+        // ka email bhi ho sakta hai, aur unhe 'Photos Required' message NAHI jaana chahiye.
+        channels: ['SMS'],
+        contactEmail: null,       // Email bilkul nahi bhejna - intentional
+        contactPhone: targetPhone,
+        propertyAddress
+      });
+    }
 
     // CLIENT REQUIREMENT (Oct 27 Update):
     // "When quotes are sent, we need to send a reply to the manager saying:

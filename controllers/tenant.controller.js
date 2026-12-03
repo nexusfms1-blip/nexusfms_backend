@@ -5,6 +5,21 @@ const { sendSms } = require('../services/notification/providers/sms.provider');
 const { sendEmail } = require('../services/notification/providers/email.provider');
 const { dispatchN8NWebhook } = require('../services/webhook.service');
 const { normalizePhoneNumber } = require('../utils/phoneNormalizer');
+const { normalizeContactPhones, parseJsonArray } = require('../utils/workOrderExtras');
+
+const formatResidentRow = (r) => {
+  if (!r) return r;
+  const normalized = normalizeContactPhones(
+    parseJsonArray(r.additional_phones),
+    r.phone || ''
+  );
+  return {
+    ...r,
+    phone: normalized.primaryPhone || r.phone || '',
+    additionalPhones: normalized.contactPhones,
+    additional_phones: normalized.contactPhones,
+  };
+};
 
 // @desc    Get all residents / tenants (supports optional search filter)
 // @route   GET /api/v1/tenants
@@ -12,23 +27,24 @@ const { normalizePhoneNumber } = require('../utils/phoneNormalizer');
 const getTenants = async (req, res, next) => {
   try {
     const { search } = req.query;
-    let sql = 'SELECT id, full_name, phone, email, address, notes, avatar_url, document_url, created_at, updated_at FROM residents';
+    let sql = 'SELECT id, full_name, phone, additional_phones, email, address, notes, avatar_url, document_url, created_at, updated_at FROM residents';
     const queryParams = [];
 
     if (search && search.trim() !== '') {
       const term = `%${search.trim()}%`;
-      sql += ' WHERE full_name LIKE ? OR phone LIKE ? OR email LIKE ? OR address LIKE ?';
-      queryParams.push(term, term, term, term);
+      sql += ' WHERE full_name LIKE ? OR phone LIKE ? OR additional_phones LIKE ? OR email LIKE ? OR address LIKE ?';
+      queryParams.push(term, term, term, term, term);
     }
 
     sql += ' ORDER BY created_at DESC';
 
     const [rows] = await pool.query(sql, queryParams);
+    const formatted = rows.map(formatResidentRow);
 
     res.status(200).json({
       success: true,
-      count: rows.length,
-      data: rows,
+      count: formatted.length,
+      data: formatted,
     });
   } catch (err) {
     next(err);
@@ -42,7 +58,7 @@ const getTenantById = async (req, res, next) => {
   try {
     const { id } = req.params;
     const [rows] = await pool.query(
-      'SELECT id, full_name, phone, email, address, notes, avatar_url, document_url, created_at, updated_at FROM residents WHERE id = ?',
+      'SELECT id, full_name, phone, additional_phones, email, address, notes, avatar_url, document_url, created_at, updated_at FROM residents WHERE id = ?',
       [id]
     );
 
@@ -55,7 +71,7 @@ const getTenantById = async (req, res, next) => {
 
     res.status(200).json({
       success: true,
-      data: rows[0],
+      data: formatResidentRow(rows[0]),
     });
   } catch (err) {
     next(err);
@@ -68,11 +84,16 @@ const getTenantById = async (req, res, next) => {
 const createTenant = async (req, res, next) => {
   try {
     const { full_name, name, phone, email, address, notes } = req.body;
+    const rawExtraPhones = req.body.additional_phones !== undefined ? req.body.additional_phones : req.body.additionalPhones;
     
     // Support both full_name and name keys from frontend
     const residentName = (full_name || name || '').trim();
     const rawPhone = (phone || '').trim();
-    const residentPhone = normalizePhoneNumber(rawPhone);
+    const normalizedPhones = normalizeContactPhones(rawExtraPhones, rawPhone);
+    const residentPhone = normalizedPhones.primaryPhone || normalizePhoneNumber(rawPhone);
+    const additionalPhonesJson = normalizedPhones.contactPhones.length > 0
+      ? JSON.stringify(normalizedPhones.contactPhones)
+      : null;
     const residentAddress = (address || '').trim();
     const residentEmail = email && email.trim() !== '' ? email.trim() : null;
     const residentNotes = notes && notes.trim() !== '' ? notes.trim() : null;
@@ -112,12 +133,12 @@ const createTenant = async (req, res, next) => {
     }
 
     const [result] = await pool.query(
-      'INSERT INTO residents (full_name, phone, email, address, notes, avatar_url, document_url) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [residentName, residentPhone, residentEmail, residentAddress, residentNotes, avatarPath, documentPath]
+      'INSERT INTO residents (full_name, phone, additional_phones, email, address, notes, avatar_url, document_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [residentName, residentPhone, additionalPhonesJson, residentEmail, residentAddress, residentNotes, avatarPath, documentPath]
     );
 
     const [newResidentRows] = await pool.query(
-      'SELECT id, full_name, phone, email, address, notes, avatar_url, document_url, created_at, updated_at FROM residents WHERE id = ?',
+      'SELECT id, full_name, phone, additional_phones, email, address, notes, avatar_url, document_url, created_at, updated_at FROM residents WHERE id = ?',
       [result.insertId]
     );
 
@@ -186,7 +207,7 @@ const createTenant = async (req, res, next) => {
     res.status(201).json({
       success: true,
       message: 'Resident created successfully.',
-      data: newResidentRows[0],
+      data: formatResidentRow(newResidentRows[0]),
     });
   } catch (err) {
     next(err);
@@ -200,8 +221,9 @@ const updateTenant = async (req, res, next) => {
   try {
     const { id } = req.params;
     const { full_name, name, phone, email, address, notes } = req.body;
+    const rawExtraPhones = req.body.additional_phones !== undefined ? req.body.additional_phones : req.body.additionalPhones;
 
-    const [existing] = await pool.query('SELECT id, avatar_url, document_url FROM residents WHERE id = ?', [id]);
+    const [existing] = await pool.query('SELECT id, avatar_url, document_url, additional_phones FROM residents WHERE id = ?', [id]);
     if (existing.length === 0) {
       return res.status(404).json({
         success: false,
@@ -211,7 +233,13 @@ const updateTenant = async (req, res, next) => {
 
     const residentName = (full_name || name || '').trim();
     const rawPhone = (phone || '').trim();
-    const residentPhone = normalizePhoneNumber(rawPhone);
+    const normalizedPhones = rawExtraPhones !== undefined
+      ? normalizeContactPhones(rawExtraPhones, rawPhone)
+      : normalizeContactPhones(parseJsonArray(existing[0].additional_phones), rawPhone);
+    const residentPhone = normalizedPhones.primaryPhone || normalizePhoneNumber(rawPhone);
+    const additionalPhonesJson = normalizedPhones.contactPhones.length > 0
+      ? JSON.stringify(normalizedPhones.contactPhones)
+      : null;
     const residentAddress = (address || '').trim();
     const residentEmail = email && email.trim() !== '' ? email.trim() : null;
     const residentNotes = notes && notes.trim() !== '' ? notes.trim() : null;
@@ -239,19 +267,19 @@ const updateTenant = async (req, res, next) => {
     }
 
     await pool.query(
-      'UPDATE residents SET full_name = ?, phone = ?, email = ?, address = ?, notes = ?, avatar_url = ?, document_url = ? WHERE id = ?',
-      [residentName, residentPhone, residentEmail, residentAddress, residentNotes, avatarPath, documentPath, id]
+      'UPDATE residents SET full_name = ?, phone = ?, additional_phones = ?, email = ?, address = ?, notes = ?, avatar_url = ?, document_url = ? WHERE id = ?',
+      [residentName, residentPhone, additionalPhonesJson, residentEmail, residentAddress, residentNotes, avatarPath, documentPath, id]
     );
 
     const [updatedRows] = await pool.query(
-      'SELECT id, full_name, phone, email, address, notes, avatar_url, document_url, created_at, updated_at FROM residents WHERE id = ?',
+      'SELECT id, full_name, phone, additional_phones, email, address, notes, avatar_url, document_url, created_at, updated_at FROM residents WHERE id = ?',
       [id]
     );
 
     res.status(200).json({
       success: true,
       message: 'Resident updated successfully.',
-      data: updatedRows[0],
+      data: formatResidentRow(updatedRows[0]),
     });
   } catch (err) {
     next(err);

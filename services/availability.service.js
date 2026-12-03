@@ -25,24 +25,166 @@ const getDayAbbreviation = (dateStr) => {
   return days[dateObj.getDay()];
 };
 
-// Robust helper to parse working days safely, handling any nested stringification or character arrays
-const parseWorkingDays = (raw) => {
-  const validDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  let curr = raw;
-  let iterations = 0;
-  while (typeof curr === 'string' && iterations < 5) {
+const VALID_DAY_MAP = {
+  sun: 'Sun', sunday: 'Sun',
+  mon: 'Mon', monday: 'Mon',
+  tue: 'Tue', tues: 'Tue', tuesday: 'Tue',
+  wed: 'Wed', wednesday: 'Wed',
+  thu: 'Thu', thur: 'Thu', thurs: 'Thu', thursday: 'Thu',
+  fri: 'Fri', friday: 'Fri',
+  sat: 'Sat', saturday: 'Sat',
+};
+
+// Normalize working_days_json safely (handles corrupted JSON, full names, lowercase, or empty array [])
+const normalizeWorkingDays = (raw) => {
+  let parsed = raw;
+  if (typeof parsed === 'string') {
     try {
-      curr = JSON.parse(curr);
-      iterations++;
+      parsed = JSON.parse(parsed);
     } catch {
-      break;
+      parsed = null;
     }
   }
-  if (Array.isArray(curr)) {
-    const valid = curr.filter(d => typeof d === 'string' && validDays.includes(d.trim()));
-    if (valid.length > 0) return valid;
+  if (!Array.isArray(parsed)) return ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+  const normalized = parsed
+    .map((d) => VALID_DAY_MAP[String(d || '').trim().toLowerCase()])
+    .filter(Boolean);
+  return normalized.length > 0 ? [...new Set(normalized)] : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+};
+
+// Parse "HH:mm - HH:mm" (or "HH:mm-HH:mm") into { start, end } minutes from midnight
+const parseSlotRange = (slotText) => {
+  if (!slotText || typeof slotText !== 'string' || !slotText.includes('-')) return null;
+  const parts = slotText.split('-').map((s) => s.trim());
+  if (parts.length < 2 || !parts[0] || !parts[1]) return null;
+  const start = timeToMinutes(parts[0]);
+  const end = timeToMinutes(parts[1]);
+  if (end <= start) return null;
+  return { start, end };
+};
+
+// Half-open interval overlap check: [startA, endA) vs [startB, endB)
+const intervalsOverlap = (startA, endA, startB, endB) => startA < endB && endA > startB;
+
+// Collect unique integer staff IDs from assigned_staff_id + assigned_staff_ids JSON
+const parseStaffIdList = (assignedStaffId, assignedStaffIds) => {
+  const ids = new Set();
+  const addId = (val) => {
+    if (val === null || val === undefined) return;
+    const n = parseInt(String(val).replace(/^(stf-|usr-)/i, ''), 10);
+    if (!isNaN(n) && n > 0) ids.add(n);
+  };
+  addId(assignedStaffId);
+  if (assignedStaffIds) {
+    let arr = assignedStaffIds;
+    if (typeof arr === 'string') {
+      try { arr = JSON.parse(arr); } catch { arr = []; }
+    }
+    if (Array.isArray(arr)) arr.forEach(addId);
   }
-  return ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+  return Array.from(ids);
+};
+
+// Extract partial-day blocked intervals from unavailable_dates_json for targetDate
+const extractPartialDayBlocks = (unavail, targetDate) => {
+  const blocks = [];
+  if (!Array.isArray(unavail)) return blocks;
+  for (const item of unavail) {
+    if (typeof item === 'object' && item !== null && item.startTime && item.endTime && !item.isFullDay) {
+      const matchesDate = item.endDate && item.date
+        ? (targetDate >= item.date && targetDate <= item.endDate)
+        : item.date === targetDate;
+      if (matchesDate) {
+        const bStart = timeToMinutes(item.startTime);
+        const bEnd = timeToMinutes(item.endTime);
+        if (bEnd > bStart) blocks.push({ start: bStart, end: bEnd });
+      }
+    }
+  }
+  return blocks;
+};
+
+// Current date ('YYYY-MM-DD') and minutes from midnight in Europe/London
+const getCurrentLondonDateAndMinutes = (now = new Date()) => {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/London',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+  const map = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  const hour = parseInt(map.hour, 10) % 24;
+  const minute = parseInt(map.minute, 10) || 0;
+  return {
+    date: `${map.year}-${map.month}-${map.day}`,
+    minutes: hour * 60 + minute,
+  };
+};
+
+/**
+ * Find existing non-cancelled/non-waiting jobs for given staff ID(s) on targetDate
+ * whose [start, end) minutes overlap [startMin, endMin).
+ * Checks BOTH assigned_staff_id and assigned_staff_ids JSON.
+ */
+const findStaffOverlappingJobs = async (staffIds, targetDate, startMin, endMin, options = {}) => {
+  const {
+    excludeJobId = null,
+    connection = pool,
+    forUpdate = false,
+    includeStaffName = false,
+  } = options;
+
+  const normalizedIds = Array.isArray(staffIds)
+    ? [...new Set(staffIds.map((v) => parseInt(String(v).replace(/^(stf-|usr-)/i, ''), 10)).filter((n) => !isNaN(n) && n > 0))]
+    : parseStaffIdList(staffIds, null);
+
+  if (normalizedIds.length === 0 || !targetDate || startMin === null || endMin === null || endMin <= startMin) {
+    return [];
+  }
+
+  const staffConditions = normalizedIds
+    .map(() => '(w.assigned_staff_id = ? OR (w.assigned_staff_ids IS NOT NULL AND JSON_CONTAINS(w.assigned_staff_ids, CAST(? AS CHAR), "$")))')
+    .join(' OR ');
+  const staffParams = normalizedIds.flatMap((sId) => [sId, sId]);
+
+  const selectCols = includeStaffName
+    ? 'w.id, w.job_number, w.title, w.scheduled_time_slot, w.assigned_staff_id, w.assigned_staff_ids, u.full_name as staff_name'
+    : 'w.id, w.job_number, w.title, w.scheduled_time_slot, w.assigned_staff_id, w.assigned_staff_ids';
+  const joinSql = includeStaffName
+    ? 'LEFT JOIN staff_profiles sp ON w.assigned_staff_id = sp.id LEFT JOIN users u ON sp.user_id = u.id'
+    : '';
+
+  const params = [targetDate];
+  let excludeSql = '';
+  if (excludeJobId !== null && excludeJobId !== undefined) {
+    excludeSql = 'AND w.id != ?';
+    params.push(excludeJobId);
+  }
+  params.push(...staffParams);
+
+  const lockSql = forUpdate ? 'FOR UPDATE' : '';
+  const [rows] = await connection.query(
+    `SELECT ${selectCols}
+     FROM work_orders w
+     ${joinSql}
+     WHERE w.scheduled_date = ? AND w.scheduled_time_slot IS NOT NULL
+       ${excludeSql}
+       AND (w.pipeline_stage IS NULL OR w.pipeline_stage NOT IN ('Cancelled', 'Jobs Waiting Booking', 'Jobs Awaiting Booking', 'Waiting Job Booking'))
+       AND (${staffConditions})
+     ${lockSql}`,
+    params
+  );
+
+  return rows.filter((row) => {
+    const parsed = parseSlotRange(row.scheduled_time_slot);
+    return parsed ? intervalsOverlap(startMin, endMin, parsed.start, parsed.end) : false;
+  });
 };
 
 /**
@@ -75,8 +217,9 @@ const calculateStaffAvailableSlots = async (staffProfileId, targetDate, duration
 
   const staff = staffRows[0];
   const dayAbbrev = getDayAbbreviation(targetDate);
-  
-  const workingDays = parseWorkingDays(staff.working_days_json);
+  const londonNow = getCurrentLondonDateAndMinutes();
+
+  const workingDays = normalizeWorkingDays(staff.working_days_json);
 
   // Check Working Day Requirement
   if (!workingDays.includes(dayAbbrev)) {
@@ -117,11 +260,11 @@ const calculateStaffAvailableSlots = async (staffProfileId, targetDate, duration
     };
   }
 
-  // Check Duty Status
-  if (staff.duty_status === 'ON_LEAVE' || staff.duty_status === 'OFF_DUTY') {
+  // Check Duty Status (ON_LEAVE / OFF_DUTY applies to today only, not all future dates)
+  if (targetDate === londonNow.date && (staff.duty_status === 'ON_LEAVE' || staff.duty_status === 'OFF_DUTY')) {
     return {
       success: true,
-      reason: `Technician is currently ${staff.duty_status === 'ON_LEAVE' ? 'on leave' : 'off duty'}`,
+      reason: `Technician is currently ${staff.duty_status === 'ON_LEAVE' ? 'on leave' : 'off duty'} today`,
       availableSlots: [],
     };
   }
@@ -132,58 +275,55 @@ const calculateStaffAvailableSlots = async (staffProfileId, targetDate, duration
   const breakEndMin = timeToMinutes(staff.break_end_time || '13:00:00');
   const durationMins = Math.round(durationHours * 60);
 
-  // 2. Fetch Existing Scheduled Jobs for this technician on targetDate
+  // 2. Fetch Existing Scheduled Jobs for this technician on targetDate (checks both single and multi-contractor columns)
   const [existingJobs] = await connection.query(
     `SELECT id, scheduled_time_slot, duration_hours 
      FROM work_orders 
-     WHERE assigned_staff_id = ? AND scheduled_date = ? AND scheduled_time_slot IS NOT NULL
+     WHERE (assigned_staff_id = ? OR (assigned_staff_ids IS NOT NULL AND JSON_CONTAINS(assigned_staff_ids, CAST(? AS CHAR), "$")))
+       AND scheduled_date = ? AND scheduled_time_slot IS NOT NULL
        AND (pipeline_stage IS NULL OR pipeline_stage NOT IN ('Cancelled', 'Jobs Waiting Booking', 'Jobs Awaiting Booking', 'Waiting Job Booking'))`,
-    [staffProfileId, targetDate]
+    [staffProfileId, staffProfileId, targetDate]
   );
 
   const occupiedIntervals = [];
 
   for (const job of existingJobs) {
-    const slotText = job.scheduled_time_slot;
-    if (slotText && slotText.includes('-')) {
-      const parts = slotText.split('-').map(s => s.trim());
-      const startMin = timeToMinutes(parts[0]);
-      const endMin = timeToMinutes(parts[1]);
-      occupiedIntervals.push({ start: startMin, end: endMin });
-    }
+    const parsed = parseSlotRange(job.scheduled_time_slot);
+    if (parsed) occupiedIntervals.push(parsed);
   }
 
   // Include custom blocked time intervals for targetDate
-  if (Array.isArray(unavail)) {
-    for (const item of unavail) {
-      if (typeof item === 'object' && item !== null && item.date === targetDate && item.startTime && item.endTime) {
-        const bStart = timeToMinutes(item.startTime);
-        const bEnd = timeToMinutes(item.endTime);
-        occupiedIntervals.push({ start: bStart, end: bEnd });
-      }
-    }
+  occupiedIntervals.push(...extractPartialDayBlocks(unavail, targetDate));
+
+  // Filter out past dates / past slots for today in Europe/London
+  if (targetDate < londonNow.date) {
+    return {
+      success: true,
+      staffId: staffProfileId,
+      staffName: staff.staff_name,
+      staffEmail: staff.staff_email,
+      staffRole: staff.role_title || 'Maintenance Specialist',
+      targetDate,
+      dayAbbrev,
+      durationHours,
+      availableSlots: [],
+    };
   }
+  const minStartAllowed = targetDate === londonNow.date ? londonNow.minutes : -1;
 
   // 3. Generate Candidate Starting Slots (Every 30 mins)
   const candidateSlots = [];
   const step = 30; // 30-minute interval grid
 
   for (let slotStartMin = shiftStartMin; slotStartMin + durationMins <= shiftEndMin; slotStartMin += step) {
+    if (slotStartMin <= minStartAllowed) continue;
     const slotEndMin = slotStartMin + durationMins;
 
     // Reject if overlaps break time
-    const overlapsBreak = (slotStartMin < breakEndMin && slotEndMin > breakStartMin);
-    if (overlapsBreak) continue;
+    if (intervalsOverlap(slotStartMin, slotEndMin, breakStartMin, breakEndMin)) continue;
 
-    // Reject if overlaps existing job interval
-    let overlapsJob = false;
-    for (const jobInt of occupiedIntervals) {
-      if (slotStartMin < jobInt.end && slotEndMin > jobInt.start) {
-        overlapsJob = true;
-        break;
-      }
-    }
-    if (overlapsJob) continue;
+    // Reject if overlaps existing job or blocked interval
+    if (occupiedIntervals.some((jobInt) => intervalsOverlap(slotStartMin, slotEndMin, jobInt.start, jobInt.end))) continue;
 
     // Valid slot found!
     const startTimeStr = minutesToTime(slotStartMin);
@@ -309,9 +449,10 @@ const calculateMultiStaffAvailableSlots = async (
 
   // 3. Rank Staff by Preference, Skill Match & Proximity
   const cleanPrefId = preferredStaffId ? parseInt(String(preferredStaffId).replace(/^(stf-|usr-)/, ''), 10) : null;
+  const londonNow = getCurrentLondonDateAndMinutes();
 
   const rankedStaff = allStaffRows.map(staff => {
-    const days = parseWorkingDays(staff.working_days_json);
+    const days = normalizeWorkingDays(staff.working_days_json);
 
     let unavail = staff.unavailable_dates_json;
     if (typeof unavail === 'string') {
@@ -327,7 +468,7 @@ const calculateMultiStaffAvailableSlots = async (
       }
       return false;
     });
-    const isOffDutyOrLeave = staff.duty_status === 'ON_LEAVE' || staff.duty_status === 'OFF_DUTY';
+    const isOffDutyOrLeave = targetDate === londonNow.date && (staff.duty_status === 'ON_LEAVE' || staff.duty_status === 'OFF_DUTY');
 
     const isPreferred = cleanPrefId && (staff.id === cleanPrefId || staff.user_id === cleanPrefId);
     const skillScore = computeSkillMatchScore(staff.role_title, aiInfo.category, jobDesc);
@@ -341,6 +482,7 @@ const calculateMultiStaffAvailableSlots = async (
     return {
       ...staff,
       workingDays: days,
+      unavailDates: unavail,
       worksOnDay,
       isDateUnavailable,
       isOffDutyOrLeave,
@@ -386,40 +528,41 @@ const calculateMultiStaffAvailableSlots = async (
     };
   }
 
-  // 4. Fetch all scheduled jobs on targetDate across these technicians
+  // 4. Fetch all scheduled jobs on targetDate (check both assigned_staff_id and assigned_staff_ids)
   const staffIds = availableStaffOnDay.map(s => s.id);
   const [existingJobs] = await connection.query(
-    `SELECT id, assigned_staff_id, scheduled_time_slot, duration_hours 
+    `SELECT id, assigned_staff_id, assigned_staff_ids, scheduled_time_slot, duration_hours 
      FROM work_orders 
-     WHERE assigned_staff_id IN (?) AND scheduled_date = ? AND scheduled_time_slot IS NOT NULL
+     WHERE scheduled_date = ? AND scheduled_time_slot IS NOT NULL
        AND (pipeline_stage IS NULL OR pipeline_stage NOT IN ('Cancelled', 'Jobs Waiting Booking', 'Jobs Awaiting Booking', 'Waiting Job Booking'))`,
-    [staffIds, targetDate]
+    [targetDate]
   );
 
-  // Map occupied intervals by staffId
+  // Map occupied intervals by staffId (including multi-contractor jobs & partial-day blocks)
   const occupiedByStaff = {};
-  for (const sId of staffIds) {
-    occupiedByStaff[sId] = [];
+  for (const tech of availableStaffOnDay) {
+    occupiedByStaff[tech.id] = extractPartialDayBlocks(tech.unavailDates, targetDate);
   }
 
   for (const job of existingJobs) {
-    const sId = job.assigned_staff_id;
-    const slotText = job.scheduled_time_slot;
-    if (sId && slotText && slotText.includes('-')) {
-      const parts = slotText.split('-').map(s => s.trim());
-      const startMin = timeToMinutes(parts[0]);
-      const endMin = timeToMinutes(parts[1]);
+    const parsedRange = parseSlotRange(job.scheduled_time_slot);
+    if (!parsedRange) continue;
+    const jobStaffIds = parseStaffIdList(job.assigned_staff_id, job.assigned_staff_ids);
+    for (const sId of jobStaffIds) {
       if (occupiedByStaff[sId]) {
-        occupiedByStaff[sId].push({ start: startMin, end: endMin });
+        occupiedByStaff[sId].push(parsedRange);
       }
     }
   }
+
+  const isPastDate = targetDate < londonNow.date;
+  const minStartAllowed = targetDate === londonNow.date ? londonNow.minutes : -1;
 
   // 5. Build candidate slots for each working technician
   const bestTechnician = availableStaffOnDay[0];
   const candidateSlots = [];
 
-  for (const tech of availableStaffOnDay) {
+  for (const tech of (isPastDate ? [] : availableStaffOnDay)) {
     const shiftStartMin = timeToMinutes(tech.work_start_time || '08:00:00');
     const shiftEndMin = timeToMinutes(tech.work_end_time || '17:00:00');
     const breakStartMin = timeToMinutes(tech.break_start_time || '12:00:00');
@@ -429,20 +572,14 @@ const calculateMultiStaffAvailableSlots = async (
     const step = 30; // 30-min grid intervals
 
     for (let slotStartMin = shiftStartMin; slotStartMin + durationMins <= shiftEndMin; slotStartMin += step) {
+      if (slotStartMin <= minStartAllowed) continue;
       const slotEndMin = slotStartMin + durationMins;
 
       // Check break overlap
-      if (slotStartMin < breakEndMin && slotEndMin > breakStartMin) continue;
+      if (intervalsOverlap(slotStartMin, slotEndMin, breakStartMin, breakEndMin)) continue;
 
-      // Check existing job overlap
-      let overlaps = false;
-      for (const occ of occupied) {
-        if (slotStartMin < occ.end && slotEndMin > occ.start) {
-          overlaps = true;
-          break;
-        }
-      }
-      if (overlaps) continue;
+      // Check existing job or partial-day block overlap
+      if (occupied.some((occ) => intervalsOverlap(slotStartMin, slotEndMin, occ.start, occ.end))) continue;
 
       const startTimeStr = minutesToTime(slotStartMin);
       const endTimeStr = minutesToTime(slotEndMin);
@@ -504,6 +641,12 @@ const calculateMultiStaffAvailableSlots = async (
 module.exports = {
   calculateStaffAvailableSlots,
   calculateMultiStaffAvailableSlots,
+  findStaffOverlappingJobs,
+  parseSlotRange,
+  intervalsOverlap,
+  parseStaffIdList,
+  extractPartialDayBlocks,
+  getCurrentLondonDateAndMinutes,
   computeSkillMatchScore,
   computeProximityScore,
   timeToMinutes,

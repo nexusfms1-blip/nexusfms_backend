@@ -20,23 +20,16 @@ const storage = multer.diskStorage({
   },
 });
 
-// Strict Image & Document MIME Filter (Mobile Camera Photos, HEIC, JPEG, PNG, WEBP & PDFs allowed)
+// Image & Document MIME Filter (supports mobile camera formats + extension fallback)
 const imageOnlyFilter = (req, file, cb) => {
-  const allowedImageTypes = [
-    'image/jpeg',
-    'image/jpg',
-    'image/pjpeg',
-    'image/png',
-    'image/webp',
-    'image/heic',
-    'image/heif',
-    'application/pdf'
-  ];
+  const mime = (file.mimetype || '').toLowerCase();
+  const ext = path.extname(file.originalname || '').toLowerCase();
+  const allowedExts = ['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif', '.gif', '.pdf'];
 
-  if (file.mimetype.startsWith('image/') || allowedImageTypes.includes(file.mimetype.toLowerCase())) {
+  if (mime.startsWith('image/') || mime === 'application/pdf' || allowedExts.includes(ext)) {
     cb(null, true);
   } else {
-    cb(new Error(`Invalid file type '${file.mimetype}'. Only images and PDF documents are allowed.`), false);
+    cb(new Error(`Invalid file type '${file.mimetype}'. Only JPEG, PNG, WEBP, HEIC images, and PDF documents are allowed.`), false);
   }
 };
 

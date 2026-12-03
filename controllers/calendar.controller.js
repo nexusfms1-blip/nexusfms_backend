@@ -1,5 +1,5 @@
 const { pool } = require('../config/db');
-const { calculateStaffAvailableSlots, calculateMultiStaffAvailableSlots, timeToMinutes } = require('../services/availability.service');
+const { calculateStaffAvailableSlots, calculateMultiStaffAvailableSlots, findStaffOverlappingJobs, parseSlotRange, timeToMinutes } = require('../services/availability.service');
 const notificationService = require('../services/notification.service');
 const { dispatchN8NWebhook } = require('../services/webhook.service');
 
@@ -492,6 +492,7 @@ const getPublicBookingAvailableSlots = async (req, res, next) => {
 // @access  Private (Office Admin & Staff)
 const dispatchJob = async (req, res, next) => {
   const connection = await pool.getConnection();
+  let dispatchLockKey = null; // MySQL named lock key, released in every exit path below
   try {
     const {
       workOrderId, id, jobId, work_order_id,
@@ -523,7 +524,7 @@ const dispatchJob = async (req, res, next) => {
 
     // 1. Lock Target Work Order Row (SELECT ... FOR UPDATE)
     const [jobRows] = await connection.query(
-      'SELECT id, assigned_staff_id, duration_hours FROM work_orders WHERE id = ? FOR UPDATE',
+      'SELECT id, assigned_staff_id, assigned_staff_ids, requires_multiple_contractors, scheduled_date, scheduled_time_slot, pipeline_stage, duration_hours FROM work_orders WHERE id = ? FOR UPDATE',
       [targetJobId]
     );
 
@@ -573,12 +574,85 @@ const dispatchJob = async (req, res, next) => {
       });
     }
 
-    // 3. Track History & Commit Dispatch / Booking Update
-    const isReschedule = (job.scheduled_date && (String(job.scheduled_date).substring(0, 10) !== targetDate || job.scheduled_time_slot !== targetSlot));
-    const isReassignment = (job.assigned_staff_id && job.assigned_staff_id !== finalStaffId);
+    // ── Hard anti-double-booking guard ──────────────────────────────────────
+    // The availability check above reads existing jobs with a plain SELECT, so two
+    // admins dispatching different jobs onto the same technician/slot at the same
+    // instant could both pass it before either write commits. A MySQL named lock
+    // serializes concurrent dispatches for this technician/date/slot, then a
+    // locking (FOR UPDATE) re-check against the latest committed rows catches a
+    // slot grabbed a split-second earlier — mirroring the tenant-booking guard in
+    // public.controller.js's submitPublicBooking.
+    dispatchLockKey = `booking_${finalStaffId}_${targetDate}`.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 64);
+    const [[dispatchLockRow]] = await connection.query('SELECT GET_LOCK(?, 10) as acquired', [dispatchLockKey]);
+    if (dispatchLockRow?.acquired !== 1) {
+      await connection.rollback();
+      connection.release();
+      return res.status(409).json({
+        success: false,
+        message: 'Booking Rejected: This slot is currently being dispatched by someone else. Please try again in a moment.',
+      });
+    }
 
-    if (isReschedule || isReassignment) {
+    try {
+      const dispatchRange = parseSlotRange(targetSlot) || {
+        start: timeToMinutes(targetSlot),
+        end: timeToMinutes(targetSlot) + Math.round(finalDuration * 60),
+      };
+      const dispatchConflictRows = await findStaffOverlappingJobs(
+        finalStaffId,
+        targetDate,
+        dispatchRange.start,
+        dispatchRange.end,
+        { excludeJobId: targetJobId, connection, forUpdate: true }
+      );
+
+      if (dispatchConflictRows.length > 0) {
+        await connection.query('SELECT RELEASE_LOCK(?)', [dispatchLockKey]).catch(() => {});
+        dispatchLockKey = null;
+        await connection.rollback();
+        connection.release();
+        return res.status(409).json({
+          success: false,
+          message: `Booking Rejected: Technician ID ${finalStaffId} was just booked for this slot by someone else. Please choose another time.`,
+        });
+      }
+    } catch (conflictErr) {
+      await connection.query('SELECT RELEASE_LOCK(?)', [dispatchLockKey]).catch(() => {});
+      dispatchLockKey = null;
+      await connection.rollback();
+      connection.release();
+      throw conflictErr;
+    }
+
+    // 3. Track History & Commit Dispatch / Booking Update
+    const prevDateStr = job.scheduled_date ? String(job.scheduled_date).substring(0, 10) : null;
+    const isReschedule = Boolean(prevDateStr && (prevDateStr !== targetDate || job.scheduled_time_slot !== targetSlot));
+    const isReassignment = Boolean(job.assigned_staff_id && Number(job.assigned_staff_id) !== Number(finalStaffId));
+    const isFirstDispatch = !prevDateStr && !isReassignment;
+
+    if (isReschedule || isReassignment || isFirstDispatch) {
       try {
+        let staffNote = `Updated by ${req.user?.full_name || 'Admin'} on calendar.`;
+        if (isReassignment) {
+          const [staffNameRows] = await connection.query(
+            `SELECT sp.id, u.full_name
+             FROM staff_profiles sp
+             JOIN users u ON sp.user_id = u.id
+             WHERE sp.id IN (?, ?)`,
+            [job.assigned_staff_id, finalStaffId]
+          );
+          const nameMap = Object.fromEntries(staffNameRows.map(r => [Number(r.id), r.full_name]));
+          const prevName = nameMap[Number(job.assigned_staff_id)] || `Staff #${job.assigned_staff_id}`;
+          const nextName = nameMap[Number(finalStaffId)] || `Staff #${finalStaffId}`;
+          staffNote = `Reassigned from ${prevName} to ${nextName} (${isReschedule ? 'rescheduled slot' : 'same slot'}) by ${req.user?.full_name || 'Admin'}.`;
+
+          await connection.query(
+            `INSERT INTO job_assignment_logs
+              (work_order_id, staff_id, assigned_by, assignment_type, trade_category, match_score, selection_reason)
+             VALUES (?, ?, ?, 'REASSIGNMENT', NULL, 0, ?)`,
+            [targetJobId, finalStaffId, req.user?.full_name || 'Office Admin', staffNote]
+          ).catch(() => {});
+        }
         await connection.query(
           `INSERT INTO appointment_history (
             work_order_id, action_type, previous_date, previous_time, new_date, new_time,
@@ -586,15 +660,21 @@ const dispatchJob = async (req, res, next) => {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             targetJobId,
-            isReschedule ? 'RESCHEDULE' : 'REASSIGNMENT',
-            job.scheduled_date ? String(job.scheduled_date).substring(0, 10) : null,
+            isReschedule ? 'RESCHEDULE' : isReassignment ? 'REASSIGNMENT' : 'DISPATCH',
+            prevDateStr,
             job.scheduled_time_slot || null,
             targetDate,
             targetSlot,
             req.user?.id || null,
             req.user?.role || 'OFFICE_ADMIN',
-            isReschedule ? 'Calendar Drag / Reschedule' : 'Technician Reassigned',
-            `Updated by ${req.user?.full_name || 'Admin'} on calendar.`
+            isReschedule && isReassignment
+              ? 'Calendar Reschedule & Technician Reassigned'
+              : isReschedule
+                ? 'Calendar Drag / Reschedule'
+                : isReassignment
+                  ? 'Technician Reassigned'
+                  : 'Calendar Dispatch',
+            staffNote
           ]
         );
       } catch (histErr) {
@@ -602,9 +682,15 @@ const dispatchJob = async (req, res, next) => {
       }
     }
 
+    const updatedStaffIdsJson =
+      isReassignment && !job.requires_multiple_contractors
+        ? JSON.stringify([finalStaffId])
+        : (job.assigned_staff_ids || JSON.stringify([finalStaffId]));
+
     await connection.query(
       `UPDATE work_orders SET 
         assigned_staff_id = ?,
+        assigned_staff_ids = ?,
         scheduled_date = ?,
         scheduled_time_slot = ?,
         previous_appointment_date = IF(? = 1, scheduled_date, previous_appointment_date),
@@ -613,7 +699,7 @@ const dispatchJob = async (req, res, next) => {
         cancellation_reason = NULL,
         pipeline_stage = 'Jobs'
        WHERE id = ?`,
-      [finalStaffId, targetDate, targetSlot, isReschedule ? 1 : 0, isReschedule ? 1 : 0, targetJobId]
+      [finalStaffId, updatedStaffIdsJson, targetDate, targetSlot, isReschedule ? 1 : 0, isReschedule ? 1 : 0, targetJobId]
     );
 
     // Stop reminders if this job had a booking request
@@ -623,6 +709,8 @@ const dispatchJob = async (req, res, next) => {
     );
 
     await connection.commit();
+    await connection.query('SELECT RELEASE_LOCK(?)', [dispatchLockKey]).catch(() => {});
+    dispatchLockKey = null;
     connection.release();
 
     const [updatedRows] = await pool.query(
@@ -817,7 +905,10 @@ const dispatchJob = async (req, res, next) => {
       data: formatJobRow(updatedRows[0], req.user ? req.user.role : null),
     });
   } catch (err) {
-    await connection.rollback();
+    if (dispatchLockKey) {
+      await connection.query('SELECT RELEASE_LOCK(?)', [dispatchLockKey]).catch(() => {});
+    }
+    await connection.rollback().catch(() => {});
     connection.release();
     next(err);
   }

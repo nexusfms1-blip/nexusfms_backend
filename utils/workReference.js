@@ -165,13 +165,14 @@ const extractReferenceFromText = (text) => {
 
 /**
  * Builds the work reference string in client format:
- * JOB REFERENCE/DOMAIN OF WHO SENT IT-FIRST HALF OF POSTCODE - MAX 4 WORDS OF WHAT JOB ENTITLES
+ *   REFERENCE NUMBER / AGENT - FIRST PART OF POSTCODE - SHORT BRIEF OF WORKS
+ *   (or AGENT - FIRST PART OF POSTCODE - SHORT BRIEF OF WORKS if no external reference)
  */
 const buildWorkReference = ({ reference, senderEmail, address, issue, managerName, defaultJobNumber, description, subject } = {}) => {
   let ref = (reference || '').toString().trim();
 
-  // If passed reference is a generic word like 'No' or 'null', clear it
-  if (/^(no|num|number|null|undefined|none)$/i.test(ref)) {
+  // If passed reference is a generic word or internal JOB-2026 number, clear it
+  if (/^(no|num|number|null|undefined|none)$/i.test(ref) || /^JOB-\d{4}-/i.test(ref)) {
     ref = '';
   }
 
@@ -184,11 +185,6 @@ const buildWorkReference = ({ reference, senderEmail, address, issue, managerNam
   }
   if (!ref && issue) {
     ref = extractReferenceFromText(issue);
-  }
-
-  // If still no reference, use defaultJobNumber (e.g. "JOB-2026-8568")
-  if (!ref && defaultJobNumber) {
-    ref = defaultJobNumber.toString().trim();
   }
 
   const domain = extractSenderDomain(senderEmail, managerName);
@@ -221,21 +217,84 @@ const buildWorkReference = ({ reference, senderEmail, address, issue, managerNam
     words = 'Maintenance Request';
   }
 
-  // Middle part: "domain-POSTCODE" (e.g. "martinco-B12" or "apmestates-B31" or "foxtons-W1D")
-  const middle = [domain, postcode].filter(Boolean).join('-');
-
-  // Format: "JOB REFERENCE/DOMAIN-POSTCODE - 4 WORDS"
+  // Head: "REF / AGENT" when external reference exists, else AGENT (or defaultJobNumber if no agent)
   let head = '';
-  if (ref && middle) {
-    head = `${ref}/${middle}`;
+  if (ref && domain) {
+    head = `${ref} / ${domain}`;
   } else if (ref) {
     head = ref;
-  } else if (middle) {
-    head = middle;
+  } else if (domain) {
+    head = domain;
+  } else if (defaultJobNumber) {
+    head = defaultJobNumber.toString().trim();
   }
 
-  const result = head ? `${head} - ${words}` : words;
+  const result = [head, postcode, words].filter(Boolean).join(' - ');
   return result.slice(0, 255);
+};
+
+const STREET_ABBREV_MAP = {
+  st: 'street',
+  str: 'street',
+  rd: 'road',
+  ave: 'avenue',
+  av: 'avenue',
+  ln: 'lane',
+  dr: 'drive',
+  cl: 'close',
+  ct: 'court',
+  gdns: 'gardens',
+  sq: 'square',
+  pl: 'place',
+  cres: 'crescent',
+  terr: 'terrace',
+};
+
+/**
+ * Extracts normalized address components (postcode, unitNumber, houseNumber, fullAlphaNum)
+ * for 30-day duplicate property detection.
+ */
+const normalizeAddressForDedup = (address) => {
+  if (!address || typeof address !== 'string') {
+    return { postcode: '', unitNumber: '', houseNumber: '', fullNorm: '' };
+  }
+  const lower = address.toLowerCase();
+  const fullPostcodeMatch = lower.match(/\b([a-z]{1,2}\d[a-z\d]?)\s*(\d[a-z]{2})\b/i);
+  const postcode = fullPostcodeMatch
+    ? `${fullPostcodeMatch[1]}${fullPostcodeMatch[2]}`.toLowerCase()
+    : extractPostcodeOutward(address).toLowerCase();
+
+  const unitRegex = /\b(?:flat|apt|apartment|unit|room)\s*(?:no\.?\s*)?([a-z0-9]+)\b/i;
+  const unitMatch = lower.match(unitRegex);
+  const unitNumber = unitMatch ? unitMatch[1].toLowerCase() : '';
+
+  const withoutPostcodeAndUnit = lower
+    .replace(/\b([a-z]{1,2}\d[a-z\d]?)\s*(\d[a-z]{2})\b/gi, ' ')
+    .replace(unitRegex, ' ');
+  const houseMatch = withoutPostcodeAndUnit.match(/\b(\d+[a-z]?)\b/i);
+  const houseNumber = houseMatch ? houseMatch[1].toLowerCase() : '';
+
+  const expandedTokens = lower
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((tok) => STREET_ABBREV_MAP[tok] || tok);
+  const fullNorm = expandedTokens.join('');
+
+  return { postcode, unitNumber, houseNumber, fullNorm };
+};
+
+const addressesMatchForDedup = (addrA, addrB) => {
+  const a = normalizeAddressForDedup(addrA);
+  const b = normalizeAddressForDedup(addrB);
+  if (!a.fullNorm || !b.fullNorm) return false;
+  if (a.unitNumber && b.unitNumber && a.unitNumber !== b.unitNumber) {
+    return false;
+  }
+  if (a.postcode && b.postcode && a.houseNumber && b.houseNumber) {
+    return a.postcode === b.postcode && a.houseNumber === b.houseNumber;
+  }
+  return a.fullNorm === b.fullNorm;
 };
 
 module.exports = {
@@ -244,4 +303,6 @@ module.exports = {
   extractPostcodeOutward,
   summariseJob,
   extractReferenceFromText,
+  normalizeAddressForDedup,
+  addressesMatchForDedup,
 };

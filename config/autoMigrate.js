@@ -78,7 +78,9 @@ const runAutoMigrations = async () => {
       { name: 'contractor_reminder_active', ddl: "ALTER TABLE work_orders ADD COLUMN contractor_reminder_active TINYINT(1) NOT NULL DEFAULT 0" },
       { name: 'last_contractor_reminder_at', ddl: "ALTER TABLE work_orders ADD COLUMN last_contractor_reminder_at DATETIME DEFAULT NULL" },
       { name: 'contractor_reminder_count', ddl: "ALTER TABLE work_orders ADD COLUMN contractor_reminder_count INT NOT NULL DEFAULT 0" },
-      { name: 'asana_task_id', ddl: "ALTER TABLE work_orders ADD COLUMN asana_task_id VARCHAR(100) DEFAULT NULL" }
+      { name: 'asana_task_id', ddl: "ALTER TABLE work_orders ADD COLUMN asana_task_id VARCHAR(100) DEFAULT NULL" },
+      { name: 'job_tasks', ddl: "ALTER TABLE work_orders ADD COLUMN job_tasks LONGTEXT DEFAULT NULL" },
+      { name: 'contact_phones', ddl: "ALTER TABLE work_orders ADD COLUMN contact_phones LONGTEXT DEFAULT NULL" }
     ];
 
     for (const col of optionalColumns) {
@@ -110,7 +112,18 @@ const runAutoMigrations = async () => {
       // Ignored if already nullable
     }
 
-    // 5. Ensure staff_profiles table has trade & workload management columns
+    // 5. Ensure residents & booking_requests & staff_profiles have required optional columns
+    const extraMigrations = [
+      "ALTER TABLE residents ADD COLUMN additional_phones LONGTEXT DEFAULT NULL",
+      "ALTER TABLE booking_requests ADD COLUMN booked_by_phone VARCHAR(50) DEFAULT NULL",
+    ];
+    for (const ddl of extraMigrations) {
+      try {
+        await pool.query(ddl);
+      } catch (err) {}
+    }
+
+    // 5b. Ensure staff_profiles table has trade & workload management columns
     const staffColumns = [
       { name: 'trades_json', ddl: "ALTER TABLE staff_profiles ADD COLUMN trades_json JSON DEFAULT NULL" },
       { name: 'max_active_jobs', ddl: "ALTER TABLE staff_profiles ADD COLUMN max_active_jobs INT NOT NULL DEFAULT 5" }

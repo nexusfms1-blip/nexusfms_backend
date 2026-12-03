@@ -4,6 +4,12 @@ const { uploadMediaFile } = require('../services/cloudinary.service');
 const { dispatchN8NWebhook, getAdminAndOfficeRecipientEmail } = require('../services/webhook.service');
 const { syncWorkOrderToAsana } = require('../services/asana.service');
 const { isStaffAssignedToJob } = require('../utils/staffId');
+const {
+  normalizeJobTasks,
+  tasksToDescription,
+  normalizeContactPhones,
+  parseJsonArray,
+} = require('../utils/workOrderExtras');
 
 
 // Helper to resolve staff profile ID from logged in user ID
@@ -32,8 +38,98 @@ const formatMediaUrl = (url) => {
   return `${backendBase}${cleanPath}`;
 };
 
+// Shared evidence fetcher for Staff Portal (keeps getMyAssignedJobs & getMyAssignedJobById consistent)
+const fetchStaffPortalEvidence = async (jobIds = []) => {
+  const customerMediaByJob = {};
+  const completionMediaByJob = {};
+  const completionsByJob = {};
+  const cancellationMediaByJob = {};
+
+  if (!Array.isArray(jobIds) || jobIds.length === 0) {
+    return { customerMediaByJob, completionMediaByJob, completionsByJob, cancellationMediaByJob };
+  }
+
+  const [[custRows], [staffMediaRows], [compRows], [cancelMediaRows]] = await Promise.all([
+    pool.query(
+      `SELECT id, work_order_id, file_name, file_path, media_type, created_at
+       FROM customer_media_uploads
+       WHERE work_order_id IN (?)
+       ORDER BY created_at ASC, id ASC`,
+      [jobIds]
+    ),
+    pool.query(
+      `SELECT m.id, m.completion_id, m.work_order_id, m.file_name, m.file_path, m.file_size_bytes, m.mime_type, m.media_type, m.created_at,
+              c.staff_id, u.full_name as staff_name
+       FROM staff_completion_media m
+       LEFT JOIN staff_job_completions c ON m.completion_id = c.id
+       LEFT JOIN staff_profiles sp ON c.staff_id = sp.id
+       LEFT JOIN users u ON sp.user_id = u.id
+       WHERE m.work_order_id IN (?)
+       ORDER BY m.created_at DESC, m.id DESC`,
+      [jobIds]
+    ).catch(() => [[]]),
+    pool.query(
+      `SELECT c.id, c.work_order_id, c.staff_id, c.work_report_summary, c.materials_used, c.completion_status, c.completed_at, c.created_at,
+              u.full_name as staff_name, sp.staff_code
+       FROM staff_job_completions c
+       LEFT JOIN staff_profiles sp ON c.staff_id = sp.id
+       LEFT JOIN users u ON sp.user_id = u.id
+       WHERE c.work_order_id IN (?)
+       ORDER BY c.completed_at DESC, c.id DESC`,
+      [jobIds]
+    ).catch(() => [[]]),
+    pool.query(
+      `SELECT cm.id, cm.work_order_id, cm.appointment_history_id, cm.file_name, cm.file_path, cm.mime_type, cm.created_at,
+              u.full_name as uploaded_by_name
+       FROM cancellation_media_uploads cm
+       LEFT JOIN users u ON cm.uploaded_by = u.id
+       WHERE cm.work_order_id IN (?)
+       ORDER BY cm.created_at DESC, cm.id DESC`,
+      [jobIds]
+    ).catch(() => [[]]),
+  ]);
+
+  for (const m of custRows) {
+    if (!customerMediaByJob[m.work_order_id]) customerMediaByJob[m.work_order_id] = [];
+    customerMediaByJob[m.work_order_id].push(m);
+  }
+  for (const m of staffMediaRows) {
+    if (!completionMediaByJob[m.work_order_id]) completionMediaByJob[m.work_order_id] = [];
+    completionMediaByJob[m.work_order_id].push({
+      id: m.id,
+      completionId: m.completion_id,
+      staffId: m.staff_id || null,
+      staffName: m.staff_name || null,
+      fileName: m.file_name,
+      filePath: formatMediaUrl(m.file_path),
+      fileSize: m.file_size_bytes || null,
+      mimeType: m.mime_type || null,
+      mediaType: m.media_type || 'PHOTO',
+      uploadedAt: m.created_at,
+    });
+  }
+  for (const c of compRows) {
+    if (!completionsByJob[c.work_order_id]) completionsByJob[c.work_order_id] = [];
+    completionsByJob[c.work_order_id].push(c);
+  }
+  for (const cm of cancelMediaRows) {
+    if (!cancellationMediaByJob[cm.work_order_id]) cancellationMediaByJob[cm.work_order_id] = [];
+    cancellationMediaByJob[cm.work_order_id].push({
+      id: cm.id,
+      appointmentHistoryId: cm.appointment_history_id,
+      fileName: cm.file_name,
+      filePath: formatMediaUrl(cm.file_path),
+      mimeType: cm.mime_type || null,
+      uploadedByName: cm.uploaded_by_name || null,
+      uploadedAt: cm.created_at,
+    });
+  }
+
+  return { customerMediaByJob, completionMediaByJob, completionsByJob, cancellationMediaByJob };
+};
+
 // Helper to format raw database row to Frontend job object
-const formatJobRow = (r, mediaList = [], staffMap = {}, currentStaffId = null, completionInfo = null) => {
+const formatJobRow = (r, mediaList = [], staffMap = {}, currentStaffId = null, completionsList = null, extras = {}) => {
   const assignedIds = r.assigned_staff_ids 
     ? (typeof r.assigned_staff_ids === 'string' ? JSON.parse(r.assigned_staff_ids) : r.assigned_staff_ids) 
     : (r.assigned_staff_id ? [r.assigned_staff_id] : []);
@@ -54,6 +150,36 @@ const formatJobRow = (r, mediaList = [], staffMap = {}, currentStaffId = null, c
     .map(id => staffMap[cleanNum(id)]?.name || (cleanNum(id) === cleanNum(r.assigned_staff_id) ? r.staff_name : null))
     .filter(Boolean);
 
+  const rawPhone = r.live_contact_phone || r.contact_phone || '';
+  const mergedPhones = normalizeContactPhones(
+    [
+      ...parseJsonArray(r.contact_phones),
+      ...(r.contact_phone ? [r.contact_phone] : []),
+      ...parseJsonArray(r.live_additional_phones),
+    ],
+    rawPhone
+  );
+  const jobTasksList = normalizeJobTasks(r.job_tasks);
+
+  const rawCompletions = Array.isArray(completionsList)
+    ? completionsList
+    : (completionsList ? [completionsList] : []);
+  const latestCompletion = rawCompletions[0] || null;
+  const staffPhotos = Array.isArray(extras.completionPhotos) ? extras.completionPhotos : [];
+  const cancelPhotos = Array.isArray(extras.cancellationPhotos) ? extras.cancellationPhotos : [];
+
+  const formattedReports = rawCompletions.map(c => ({
+    id: c.id,
+    staffId: c.staff_id || null,
+    staffName: c.staff_name || staffMap[cleanNum(c.staff_id)]?.name || 'Technician',
+    staffCode: c.staff_code || staffMap[cleanNum(c.staff_id)]?.staff_code || null,
+    workReportSummary: c.work_report_summary || c.notes || '',
+    materialsUsed: c.materials_used || null,
+    completionStatus: c.completion_status || 'COMPLETED',
+    completedAt: c.completed_at || c.created_at || null,
+    photos: staffPhotos.filter(p => Number(p.completionId) === Number(c.id)),
+  }));
+
   return {
     id: r.id,
     jobNumber: r.job_number,
@@ -61,10 +187,12 @@ const formatJobRow = (r, mediaList = [], staffMap = {}, currentStaffId = null, c
     title: r.title,
     tenantId: r.resident_id || null,
     tenantName: r.live_resident_name || r.resident_name,
-    contactPhone: r.live_contact_phone || r.contact_phone,
+    contactPhone: mergedPhones.primaryPhone || rawPhone,
+    contactPhones: mergedPhones.contactPhones,
     contactEmail: r.live_contact_email || r.contact_email || '',
     address: r.live_property_address || r.property_address,
-    description: r.description || '',
+    description: r.description || tasksToDescription(jobTasksList) || '',
+    jobTasks: jobTasksList,
     durationHours: parseFloat(r.duration_hours || 1.5),
     assignedStaffId: r.assigned_staff_id || null,
     assignedStaffIds: assignedIds,
@@ -83,15 +211,23 @@ const formatJobRow = (r, mediaList = [], staffMap = {}, currentStaffId = null, c
     cancelledAt: r.cancelled_at || null,
     previousAppointmentDate: r.previous_appointment_date ? String(r.previous_appointment_date).substring(0, 10) : null,
     previousAppointmentTime: r.previous_appointment_time || null,
-    // Completion Report Info
-    completionReport: completionInfo ? {
-      workReportSummary: completionInfo.notes || '',
-      completionStatus: completionInfo.completion_status || 'COMPLETED',
-      completedAt: completionInfo.completed_at || null,
-      actualHoursSpent: completionInfo.actual_hours_spent || null
+    // Completion Report Info (latest + full multi-visit history)
+    completionReport: latestCompletion ? {
+      id: latestCompletion.id,
+      staffId: latestCompletion.staff_id || null,
+      staffName: latestCompletion.staff_name || staffMap[cleanNum(latestCompletion.staff_id)]?.name || null,
+      workReportSummary: latestCompletion.work_report_summary || latestCompletion.notes || '',
+      materialsUsed: latestCompletion.materials_used || null,
+      completionStatus: latestCompletion.completion_status || 'COMPLETED',
+      completedAt: latestCompletion.completed_at || latestCompletion.created_at || null,
     } : null,
-    workReportSummary: completionInfo?.notes || null,
-    completedAt: completionInfo?.completed_at || null,
+    completionReports: formattedReports,
+    workReportSummary: latestCompletion?.work_report_summary || latestCompletion?.notes || null,
+    completedAt: latestCompletion?.completed_at || null,
+    completionPhotos: staffPhotos,
+    completionPhotosCount: staffPhotos.length,
+    cancellationPhotos: cancelPhotos,
+    appointmentHistory: Array.isArray(extras.appointmentHistory) ? extras.appointmentHistory : undefined,
     secureToken: r.secure_token,
     createdAt: r.created_at ? String(r.created_at).substring(0, 10) : null,
     residentPhotos: mediaList.map(m => ({
@@ -124,6 +260,7 @@ const getMyAssignedJobs = async (req, res, next) => {
         w.*,
         r.full_name as live_resident_name,
         r.phone as live_contact_phone,
+        r.additional_phones as live_additional_phones,
         r.email as live_contact_email,
         r.address as live_property_address,
         u.full_name as staff_name,
@@ -149,36 +286,14 @@ const getMyAssignedJobs = async (req, res, next) => {
 
     const [rows] = await pool.query(sql, queryParams);
 
-    // Batch query customer_media_uploads and completions for all jobs
-    let mediaByJob = {};
-    let completionsByJob = {};
-    if (rows.length > 0) {
-      const jobIds = rows.map(r => r.id);
-      const [mediaRows] = await pool.query(
-        `SELECT id, work_order_id, file_name, file_path, media_type, created_at 
-         FROM customer_media_uploads 
-         WHERE work_order_id IN (?)`,
-        [jobIds]
-      );
-      for (const m of mediaRows) {
-        if (!mediaByJob[m.work_order_id]) mediaByJob[m.work_order_id] = [];
-        mediaByJob[m.work_order_id].push(m);
-      }
-
-      try {
-        const [compRows] = await pool.query(
-          `SELECT work_order_id, notes, completion_status, completed_at, actual_hours_spent
-           FROM staff_job_completions
-           WHERE work_order_id IN (?)`,
-          [jobIds]
-        );
-        for (const c of compRows) {
-          completionsByJob[c.work_order_id] = c;
-        }
-      } catch (compErr) {
-        console.warn('[StaffPortal] Could not query completions:', compErr.message);
-      }
-    }
+    // Batch query customer media, staff completion photos, all visit reports, and reschedule proof media
+    const jobIds = rows.map(r => r.id);
+    const {
+      customerMediaByJob,
+      completionMediaByJob,
+      completionsByJob,
+      cancellationMediaByJob,
+    } = await fetchStaffPortalEvidence(jobIds);
 
     // Fetch staff lookup for multi-assigned technician names
     const [allStaff] = await pool.query(
@@ -191,7 +306,19 @@ const getMyAssignedJobs = async (req, res, next) => {
       staffMap[s.id] = s;
     }
 
-    const jobs = rows.map(r => formatJobRow(r, mediaByJob[r.id] || [], staffMap, staffProfileId, completionsByJob[r.id]));
+    const jobs = rows.map(r =>
+      formatJobRow(
+        r,
+        customerMediaByJob[r.id] || [],
+        staffMap,
+        staffProfileId,
+        completionsByJob[r.id] || [],
+        {
+          completionPhotos: completionMediaByJob[r.id] || [],
+          cancellationPhotos: cancellationMediaByJob[r.id] || [],
+        }
+      )
+    );
 
     res.status(200).json({
       success: true,
@@ -216,6 +343,7 @@ const getMyAssignedJobById = async (req, res, next) => {
         w.*,
         r.full_name as live_resident_name,
         r.phone as live_contact_phone,
+        r.additional_phones as live_additional_phones,
         r.email as live_contact_email,
         r.address as live_property_address,
         u.full_name as staff_name,
@@ -249,39 +377,65 @@ const getMyAssignedJobById = async (req, res, next) => {
       });
     }
 
-    const [mediaRows] = await pool.query(
-      `SELECT id, work_order_id, file_name, file_path, media_type, created_at 
-       FROM customer_media_uploads 
-       WHERE work_order_id = ?`,
-      [job.id]
-    );
+    const [
+      { customerMediaByJob, completionMediaByJob, completionsByJob, cancellationMediaByJob },
+      [allStaff],
+      [appHistoryRows],
+    ] = await Promise.all([
+      fetchStaffPortalEvidence([job.id]),
+      pool.query(
+        `SELECT sp.id, u.full_name as name, u.phone, sp.staff_code 
+         FROM staff_profiles sp 
+         JOIN users u ON sp.user_id = u.id`
+      ),
+      pool.query(
+        `SELECT ah.id, ah.action_type, ah.previous_date, ah.previous_time, ah.new_date, ah.new_time,
+                ah.cancellation_type, ah.reason, ah.notes, ah.performed_by_role, ah.created_at,
+                u.full_name as performed_by_name
+         FROM appointment_history ah
+         LEFT JOIN users u ON ah.performed_by = u.id
+         WHERE ah.work_order_id = ?
+         ORDER BY ah.created_at DESC, ah.id DESC`,
+        [job.id]
+      ).catch(() => [[]]),
+    ]);
 
-    const [allStaff] = await pool.query(
-      `SELECT sp.id, u.full_name as name, u.phone, sp.staff_code 
-       FROM staff_profiles sp 
-       JOIN users u ON sp.user_id = u.id`
-    );
     const staffMap = {};
     for (const s of allStaff) {
       staffMap[s.id] = s;
     }
 
-    let compInfo = null;
-    try {
-      const [compRows] = await pool.query(
-        `SELECT work_order_id, notes, completion_status, completed_at, actual_hours_spent
-         FROM staff_job_completions
-         WHERE work_order_id = ?`,
-        [job.id]
-      );
-      if (compRows.length > 0) compInfo = compRows[0];
-    } catch (compErr) {
-      console.warn('[StaffPortal] Could not query completion for job:', compErr.message);
-    }
+    const cancelMedia = cancellationMediaByJob[job.id] || [];
+    const formattedHistory = appHistoryRows.map(ah => ({
+      id: ah.id,
+      actionType: ah.action_type,
+      previousDate: ah.previous_date ? String(ah.previous_date).substring(0, 10) : null,
+      previousTime: ah.previous_time || null,
+      newDate: ah.new_date ? String(ah.new_date).substring(0, 10) : null,
+      newTime: ah.new_time || null,
+      cancellationType: ah.cancellation_type || null,
+      reason: ah.reason || null,
+      notes: ah.notes || null,
+      performedByName: ah.performed_by_name || 'Admin / Staff',
+      performedByRole: ah.performed_by_role || 'STAFF',
+      timestamp: ah.created_at,
+      photos: cancelMedia.filter(cm => Number(cm.appointmentHistoryId) === Number(ah.id)),
+    }));
 
     res.status(200).json({
       success: true,
-      data: formatJobRow(job, mediaRows, staffMap, staffProfileId, compInfo),
+      data: formatJobRow(
+        job,
+        customerMediaByJob[job.id] || [],
+        staffMap,
+        staffProfileId,
+        completionsByJob[job.id] || [],
+        {
+          completionPhotos: completionMediaByJob[job.id] || [],
+          cancellationPhotos: cancelMedia,
+          appointmentHistory: formattedHistory,
+        }
+      ),
     });
   } catch (err) {
     next(err);
@@ -331,10 +485,10 @@ const submitWorkReport = async (req, res, next) => {
 
     const targetStaffId = staffProfileId || job.assigned_staff_id;
 
-    // Duplicate Completion Protection: Update existing report if already present for this job
+    // Preserve prior completed reports from earlier visits: only update an active non-completed draft by this staff
     const [existingReport] = await pool.query(
-      'SELECT id FROM staff_job_completions WHERE work_order_id = ?',
-      [id]
+      "SELECT id FROM staff_job_completions WHERE work_order_id = ? AND staff_id = ? AND completion_status != 'COMPLETED' ORDER BY id DESC LIMIT 1",
+      [id, targetStaffId]
     );
 
     let completionId = null;
@@ -354,8 +508,8 @@ const submitWorkReport = async (req, res, next) => {
       const [insertRes] = await pool.query(
         `INSERT INTO staff_job_completions 
           (work_order_id, staff_id, work_report_summary, materials_used, completion_status, completed_at)
-         VALUES (?, ?, ?, ?, ?, NOW())`,
-        [id, targetStaffId, reportSummary, materials, 'IN_PROGRESS']
+         VALUES (?, ?, ?, ?, 'PARTIALLY_COMPLETED', NOW())`,
+        [id, targetStaffId, reportSummary, materials]
       );
       completionId = insertRes.insertId;
     }
@@ -409,8 +563,11 @@ const uploadCompletionPhotos = async (req, res, next) => {
 
     const targetStaffId = staffProfileId || job.assigned_staff_id || null;
 
-    // Ensure staff_job_completions record exists if staff is assigned
-    const [existingReport] = await pool.query('SELECT id FROM staff_job_completions WHERE work_order_id = ?', [id]);
+    // Link photos to current technician's open draft/visit without overwriting earlier technicians' completed visits
+    const [existingReport] = await pool.query(
+      "SELECT id FROM staff_job_completions WHERE work_order_id = ? AND staff_id = ? AND completion_status != 'COMPLETED' ORDER BY id DESC LIMIT 1",
+      [id, targetStaffId]
+    );
     let completionId = null;
 
     if (existingReport.length > 0) {
@@ -420,7 +577,7 @@ const uploadCompletionPhotos = async (req, res, next) => {
         const [insertRes] = await pool.query(
           `INSERT INTO staff_job_completions 
             (work_order_id, staff_id, work_report_summary, completion_status, completed_at)
-           VALUES (?, ?, ?, 'COMPLETED', NOW())`,
+           VALUES (?, ?, ?, 'PARTIALLY_COMPLETED', NOW())`,
           [id, targetStaffId, 'Photo upload']
         );
         completionId = insertRes.insertId;
@@ -539,9 +696,9 @@ const markJobComplete = async (req, res, next) => {
       });
     }
 
-    // Update staff_job_completions status
+    // Update latest completion row for this work order
     await pool.query(
-      "UPDATE staff_job_completions SET completion_status = 'COMPLETED', completed_at = NOW() WHERE work_order_id = ?",
+      "UPDATE staff_job_completions SET completion_status = 'COMPLETED', completed_at = NOW() WHERE work_order_id = ? ORDER BY id DESC LIMIT 1",
       [id]
     );
 
@@ -550,6 +707,28 @@ const markJobComplete = async (req, res, next) => {
       "UPDATE work_orders SET pipeline_stage = 'Completed Jobs' WHERE id = ?",
       [id]
     );
+
+    // Log completion into appointment_history for full timeline visibility
+    try {
+      await pool.query(
+        `INSERT INTO appointment_history (
+          work_order_id, action_type, reason, performed_by, performed_by_role, notes
+        ) VALUES (?, 'COMPLETION', 'Work Order Completed', ?, ?, ?)`,
+        [
+          id,
+          req.user?.id || null,
+          req.user?.role || 'MAINTENANCE_STAFF',
+          JSON.stringify({
+            completionId: reportRows[0]?.id || null,
+            staffName: req.user?.full_name || 'Technician',
+            stage: 'Completed Jobs',
+            summary: String(reportRows[0]?.work_report_summary || '').slice(0, 300),
+          }),
+        ]
+      );
+    } catch (histErr) {
+      console.warn('[markJobComplete] appointment_history insert skipped:', histErr.message);
+    }
 
     const [woRows] = await pool.query("SELECT title, assigned_staff_id, assigned_staff_ids, duration_hours, resident_id, property_address FROM work_orders WHERE id = ?", [id]);
     const jobTitle = woRows[0]?.title || 'Repair Job';
@@ -630,6 +809,7 @@ const markJobComplete = async (req, res, next) => {
         w.*,
         r.full_name as live_resident_name,
         r.phone as live_contact_phone,
+        r.additional_phones as live_additional_phones,
         r.email as live_contact_email,
         r.address as live_property_address,
         u.id as staff_user_id,
@@ -791,13 +971,21 @@ const getJobCompletionEvidence = async (req, res, next) => {
       });
     }
 
-    // Fetch report, proof photos, and material costs in parallel
-    let mediaQuery = 'SELECT id, file_name, file_path, file_size_bytes, mime_type, created_at, media_type FROM staff_completion_media WHERE work_order_id = ?';
+    // Fetch all visit reports (newest first), proof photos with uploader metadata, reschedule media, and material costs
+    let mediaQuery = `
+      SELECT m.id, m.completion_id, m.file_name, m.file_path, m.file_size_bytes, m.mime_type, m.created_at, m.media_type,
+             c.staff_id, u.full_name as staff_name
+      FROM staff_completion_media m
+      LEFT JOIN staff_job_completions c ON m.completion_id = c.id
+      LEFT JOIN staff_profiles sp ON c.staff_id = sp.id
+      LEFT JOIN users u ON sp.user_id = u.id
+      WHERE m.work_order_id = ?`;
     if (req.user.role === 'OFFICE_TEAM') {
-      mediaQuery += " AND media_type != 'RECEIPT'"; // Hide financial receipts from OFFICE_TEAM
+      mediaQuery += " AND m.media_type != 'RECEIPT'"; // Hide financial receipts from OFFICE_TEAM
     }
+    mediaQuery += ' ORDER BY m.created_at DESC, m.id DESC';
 
-    const [[reports], [mediaRows], [materialsRows]] = await Promise.all([
+    const [[reports], [mediaRows], [materialsRows], [cancelMediaRows]] = await Promise.all([
       pool.query(
         `SELECT 
           c.*,
@@ -807,14 +995,24 @@ const getJobCompletionEvidence = async (req, res, next) => {
          FROM staff_job_completions c
          LEFT JOIN staff_profiles sp ON c.staff_id = sp.id
          LEFT JOIN users u ON sp.user_id = u.id
-         WHERE c.work_order_id = ?`,
+         WHERE c.work_order_id = ?
+         ORDER BY c.completed_at DESC, c.id DESC`,
         [id]
       ),
       pool.query(mediaQuery, [id]),
       pool.query(
         'SELECT id, inventory_item_id, material_name, quantity, unit_cost, total_cost, receipt_path FROM job_material_costs WHERE work_order_id = ?',
         [id]
-      )
+      ),
+      pool.query(
+        `SELECT cm.id, cm.appointment_history_id, cm.file_name, cm.file_path, cm.mime_type, cm.created_at,
+                u.full_name as uploaded_by_name
+         FROM cancellation_media_uploads cm
+         LEFT JOIN users u ON cm.uploaded_by = u.id
+         WHERE cm.work_order_id = ?
+         ORDER BY cm.created_at DESC, cm.id DESC`,
+        [id]
+      ).catch(() => [[]]),
     ]);
 
     const materials = materialsRows.map(m => {
@@ -832,6 +1030,33 @@ const getJobCompletionEvidence = async (req, res, next) => {
       return mat;
     });
 
+    const formattedPhotos = mediaRows.map(m => ({
+      id: m.id,
+      completionId: m.completion_id || null,
+      staffId: m.staff_id || null,
+      staffName: m.staff_name || null,
+      fileName: m.file_name,
+      filePath: formatMediaUrl(m.file_path),
+      fileSize: m.file_size_bytes,
+      mimeType: m.mime_type,
+      mediaType: m.media_type,
+      uploadedAt: m.created_at,
+    }));
+
+    const formattedReports = reports.map(rep => ({
+      completionId: rep.id,
+      id: rep.id,
+      staffId: rep.staff_id,
+      staffName: rep.staff_name || 'Technician',
+      staffCode: rep.staff_code,
+      roleTitle: rep.role_title || null,
+      workReportSummary: rep.work_report_summary,
+      materialsUsed: rep.materials_used,
+      completionStatus: rep.completion_status,
+      completedAt: rep.completed_at || rep.created_at,
+      photos: formattedPhotos.filter(p => Number(p.completionId) === Number(rep.id)),
+    }));
+
     res.status(200).json({
       success: true,
       data: {
@@ -839,24 +1064,17 @@ const getJobCompletionEvidence = async (req, res, next) => {
         jobNumber: job.job_number,
         title: job.title,
         pipelineStage: job.pipeline_stage,
-        report: reports.length > 0 ? {
-          completionId: reports[0].id,
-          staffId: reports[0].staff_id,
-          staffName: reports[0].staff_name,
-          staffCode: reports[0].staff_code,
-          workReportSummary: reports[0].work_report_summary,
-          materialsUsed: reports[0].materials_used,
-          completionStatus: reports[0].completion_status,
-          completedAt: reports[0].completed_at,
-        } : null,
-        photos: mediaRows.map(m => ({
-          id: m.id,
-          fileName: m.file_name,
-          filePath: m.file_path,
-          fileSize: m.file_size_bytes,
-          mimeType: m.mime_type,
-          mediaType: m.media_type,
-          uploadedAt: m.created_at,
+        report: formattedReports[0] || null,
+        reports: formattedReports,
+        photos: formattedPhotos,
+        cancellationPhotos: cancelMediaRows.map(cm => ({
+          id: cm.id,
+          appointmentHistoryId: cm.appointment_history_id,
+          fileName: cm.file_name,
+          filePath: formatMediaUrl(cm.file_path),
+          mimeType: cm.mime_type,
+          uploadedByName: cm.uploaded_by_name || null,
+          uploadedAt: cm.created_at,
         })),
         materials,
       },
@@ -901,8 +1119,9 @@ const completeJobAtomic = async (req, res, next) => {
           if (!m.material_name && m.description) m.material_name = m.description;
           if (!m.material_name || m.material_name.trim() === '') throw new Error('Material name or description is required');
           if (m.unit_cost === undefined && m.price !== undefined) m.unit_cost = m.price;
+          if (m.unit_cost === undefined || m.unit_cost === null || m.unit_cost === '') m.unit_cost = 0;
           if (m.quantity === undefined || isNaN(m.quantity) || Number(m.quantity) <= 0) m.quantity = 1;
-          if (isNaN(m.unit_cost) || Number(m.unit_cost) < 0) throw new Error('Unit cost / price must be >= 0');
+          if (isNaN(Number(m.unit_cost)) || Number(m.unit_cost) < 0) throw new Error('Unit cost / price must be >= 0');
         }
       } catch (err) {
         if (req.files) Object.values(req.files).flat().forEach(f => fs.unlink(f.path, () => {}));
@@ -911,14 +1130,12 @@ const completeJobAtomic = async (req, res, next) => {
       }
     }
 
-    // Enforce mandatory after-photo upload (accepts new uploads or previously uploaded evidence photos)
+    // Enforce mandatory after-photo upload (accepts new uploads or previously uploaded AFTER completion photos)
     const afterPhotoFiles = req.files && req.files['afterPhotos'] ? req.files['afterPhotos'] : [];
     if (afterPhotoFiles.length === 0) {
       const [existingPhotos] = await pool.query(
-        `SELECT id FROM customer_media_uploads WHERE work_order_id = ?
-         UNION
-         SELECT id FROM staff_completion_media WHERE work_order_id = ?`,
-        [id, id]
+        `SELECT id FROM staff_completion_media WHERE work_order_id = ? AND media_type = 'AFTER'`,
+        [id]
       );
       if (existingPhotos.length === 0) {
         if (req.files) Object.values(req.files).flat().forEach(f => require('fs').unlink(f.path, () => {}));
@@ -961,7 +1178,7 @@ const completeJobAtomic = async (req, res, next) => {
     const [jobRows] = await connection.query(
       `SELECT w.id, w.job_number, w.title, w.description, w.property_address, w.pipeline_stage, 
               w.assigned_staff_id, w.assigned_staff_ids, w.resident_id, w.resident_name, 
-              w.contact_phone, w.contact_email,
+              w.contact_phone, w.contact_email, w.scheduled_date, w.scheduled_time_slot,
               r.full_name as live_resident_name, r.phone as live_contact_phone, r.email as live_contact_email, r.address as live_property_address
        FROM work_orders w
        LEFT JOIN residents r ON w.resident_id = r.id
@@ -983,21 +1200,58 @@ const completeJobAtomic = async (req, res, next) => {
       throw { status: 400, message: 'Job is already completed.' };
     }
 
-    // Insert staff_job_completions
-    const [existingReport] = await connection.query('SELECT id FROM staff_job_completions WHERE work_order_id = ?', [id]);
+    // Preserve every contractor visit's report: only update an active 'Photo upload' draft by this same technician,
+    // otherwise INSERT a brand-new staff_job_completions row for this completion visit.
+    const effectiveStaffId = staffProfileId || job.assigned_staff_id || null;
+    const materialsUsedText = req.body.materials_used !== undefined
+      ? String(req.body.materials_used).trim()
+      : (parsedMaterials.length > 0 ? parsedMaterials.map(m => m.material_name).join(', ') : 'NO');
+
+    const [existingDraft] = effectiveStaffId
+      ? await connection.query(
+          "SELECT id FROM staff_job_completions WHERE work_order_id = ? AND staff_id = ? AND completion_status != 'COMPLETED' AND work_report_summary = 'Photo upload' ORDER BY id DESC LIMIT 1",
+          [id, effectiveStaffId]
+        )
+      : [[]];
+
     let completionId = null;
-    if (existingReport.length > 0) {
-      completionId = existingReport[0].id;
+    if (existingDraft.length > 0) {
+      completionId = existingDraft[0].id;
       await connection.query(
-        "UPDATE staff_job_completions SET work_report_summary = ?, staff_id = ?, completion_status = 'COMPLETED', completed_at = NOW() WHERE id = ?",
-        [completion_report.trim(), staffProfileId || job.assigned_staff_id || null, completionId]
+        "UPDATE staff_job_completions SET work_report_summary = ?, materials_used = ?, staff_id = ?, completion_status = 'COMPLETED', completed_at = NOW() WHERE id = ?",
+        [completion_report.trim(), materialsUsedText, effectiveStaffId, completionId]
       );
     } else {
       const [insertRes] = await connection.query(
-        "INSERT INTO staff_job_completions (work_order_id, staff_id, work_report_summary, completion_status, completed_at) VALUES (?, ?, ?, 'COMPLETED', NOW())",
-        [id, staffProfileId || job.assigned_staff_id || null, completion_report.trim()]
+        "INSERT INTO staff_job_completions (work_order_id, staff_id, work_report_summary, materials_used, completion_status, completed_at) VALUES (?, ?, ?, ?, 'COMPLETED', NOW())",
+        [id, effectiveStaffId, completion_report.trim(), materialsUsedText]
       );
       completionId = insertRes.insertId;
+    }
+
+    // Log completion visit in appointment_history for full stage-by-stage timeline
+    try {
+      await connection.query(
+        `INSERT INTO appointment_history (
+          work_order_id, action_type, previous_date, previous_time, reason, performed_by, performed_by_role, notes
+        ) VALUES (?, 'COMPLETION', ?, ?, 'Work Order Completed', ?, ?, ?)`,
+        [
+          id,
+          job.scheduled_date ? String(job.scheduled_date).substring(0, 10) : null,
+          job.scheduled_time_slot || null,
+          req.user?.id || null,
+          req.user?.role || 'MAINTENANCE_STAFF',
+          JSON.stringify({
+            completionId,
+            staffId: effectiveStaffId,
+            staffName: req.user?.full_name || 'Technician',
+            stage: 'Completed Jobs',
+            summary: completion_report.trim().slice(0, 300),
+          }),
+        ]
+      );
+    } catch (histErr) {
+      console.warn('[completeJobAtomic] appointment_history log skipped:', histErr.message);
     }
 
     // Insert pre-uploaded media records instantly
@@ -1048,10 +1302,20 @@ const completeJobAtomic = async (req, res, next) => {
     }
 
     // Update Work Order (Keep scheduled_date and scheduled_time_slot so completed job stays on the calendar)
-    await connection.query(
-      "UPDATE work_orders SET pipeline_stage = 'Completed Jobs' WHERE id = ?",
-      [id]
-    );
+    const rawCompletionTasks = req.body.job_tasks !== undefined ? req.body.job_tasks : req.body.jobTasks;
+    if (rawCompletionTasks !== undefined) {
+      const normalizedTasks = normalizeJobTasks(rawCompletionTasks);
+      const tasksJson = normalizedTasks.length > 0 ? JSON.stringify(normalizedTasks) : null;
+      await connection.query(
+        "UPDATE work_orders SET pipeline_stage = 'Completed Jobs', job_tasks = ? WHERE id = ?",
+        [tasksJson, id]
+      );
+    } else {
+      await connection.query(
+        "UPDATE work_orders SET pipeline_stage = 'Completed Jobs' WHERE id = ?",
+        [id]
+      );
+    }
 
     // Provide KPI points
     if (staffProfileId || job.assigned_staff_id) {
@@ -1327,8 +1591,10 @@ async function updateCompletedJobEvidence(req, res, next) {
         if (!Array.isArray(parsedMaterials)) throw new Error('Materials must be an array');
         for (const m of parsedMaterials) {
           if (!m.material_name || m.material_name.trim() === '') throw new Error('Material name required');
+          if (m.unit_cost === undefined && m.price !== undefined) m.unit_cost = m.price;
+          if (m.unit_cost === undefined || m.unit_cost === null || m.unit_cost === '') m.unit_cost = 0;
           if (isNaN(m.quantity) || Number(m.quantity) <= 0) throw new Error('Quantity must be > 0');
-          if (isNaN(m.unit_cost) || Number(m.unit_cost) < 0) throw new Error('Unit cost must be >= 0');
+          if (isNaN(Number(m.unit_cost)) || Number(m.unit_cost) < 0) throw new Error('Unit cost must be >= 0');
         }
       } catch (err) {
         connection.release();
@@ -1350,17 +1616,18 @@ async function updateCompletedJobEvidence(req, res, next) {
     const isOwner = isStaffAssignedToJob(staffProfileId, job.assigned_staff_id, job.assigned_staff_ids);
     if (!isOwner) throw { status: 403, message: 'Forbidden. You can only edit your own completed job.' };
 
-    // Update completion report if provided
-    if (completion_report && completion_report.trim()) {
+    // Update latest completion report without overwriting prior visits
+    const [completionRow] = await connection.query(
+      'SELECT id FROM staff_job_completions WHERE work_order_id = ? ORDER BY completed_at DESC, id DESC LIMIT 1',
+      [id]
+    );
+    const completionId = completionRow.length > 0 ? completionRow[0].id : null;
+    if (completionId && completion_report && completion_report.trim()) {
       await connection.query(
-        'UPDATE staff_job_completions SET work_report_summary = ? WHERE work_order_id = ?',
-        [completion_report.trim(), id]
+        'UPDATE staff_job_completions SET work_report_summary = ? WHERE id = ?',
+        [completion_report.trim(), completionId]
       );
     }
-
-    // Handle photo additions — we only ADD new photos; existing ones remain
-    const [completionRow] = await connection.query('SELECT id FROM staff_job_completions WHERE work_order_id = ?', [id]);
-    const completionId = completionRow.length > 0 ? completionRow[0].id : null;
     if (completionId && req.files) {
       for (const cat of ['beforePhotos', 'afterPhotos', 'receipts']) {
         if (req.files[cat]) {

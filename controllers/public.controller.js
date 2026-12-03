@@ -46,6 +46,13 @@ const getPublicRequestByToken = async (req, res, next) => {
 
     if (quoteRows.length > 0) {
       const q = quoteRows[0];
+      if (q.status === 'EXPIRED' || (q.expires_at && new Date(q.expires_at) < new Date() && q.status === 'PENDING')) {
+        return res.status(410).json({
+          success: false,
+          state: 'EXPIRED_TOKEN',
+          message: 'This quote upload link has expired. Please contact your property manager for a new link.',
+        });
+      }
       return res.status(200).json({
         success: true,
         type: 'QUOTE_UPLOAD',
@@ -67,6 +74,21 @@ const getPublicRequestByToken = async (req, res, next) => {
 
     if (bookingRows.length > 0) {
       const b = bookingRows[0];
+      const isBookingExpired = b.status === 'EXPIRED' || (b.expires_at && new Date(b.expires_at) < new Date() && b.status === 'WAITING_FOR_BOOKING');
+      if (isBookingExpired) {
+        return res.status(410).json({
+          success: false,
+          state: 'EXPIRED_TOKEN',
+          message: 'This booking link has expired. Please contact your property manager to receive a new link.',
+        });
+      }
+      if (b.status === 'CANCELLED' && b.pipeline_stage === 'Cancelled') {
+        return res.status(410).json({
+          success: false,
+          state: 'REVOKED_TOKEN',
+          message: 'This maintenance booking link has been deactivated.',
+        });
+      }
       const isWaitingBooking = b.status === 'WAITING_FOR_BOOKING' || 
                                b.pipeline_stage === 'Jobs Waiting Booking' || 
                                b.pipeline_stage === 'Jobs Awaiting Booking' || 
@@ -187,6 +209,7 @@ const getPublicRequestByToken = async (req, res, next) => {
 
     res.status(404).json({
       success: false,
+      state: 'INVALID_TOKEN',
       message: 'Invalid or expired secure token link.',
     });
   } catch (err) {
@@ -396,7 +419,13 @@ const submitPublicQuoteUpload = async (req, res, next) => {
   }
 };
 
-const { calculateStaffAvailableSlots, calculateMultiStaffAvailableSlots, timeToMinutes } = require('../services/availability.service');
+const {
+  calculateStaffAvailableSlots,
+  calculateMultiStaffAvailableSlots,
+  findStaffOverlappingJobs,
+  parseSlotRange,
+  timeToMinutes,
+} = require('../services/availability.service');
 
 // Finds the candidate slot matching the tenant-submitted value by comparing clock-time (minutes),
 // not raw string equality — tolerates spacing/format differences between what the slots API
@@ -433,8 +462,9 @@ const submitPublicBooking = async (req, res, next) => {
 
     // Verify token & lock work order row
     const [bookingRows] = await connection.query(
-      `SELECT b.id as request_id, b.work_order_id, b.assignment_preference_staff_id, 
-              w.assigned_staff_id, w.assigned_staff_ids, w.requires_multiple_contractors,
+      `SELECT b.id as request_id, b.work_order_id, b.assignment_preference_staff_id,
+              b.status as booking_status, b.expires_at, b.booked_date, b.booked_time_slot,
+              w.pipeline_stage, w.assigned_staff_id, w.assigned_staff_ids, w.requires_multiple_contractors,
               w.duration_hours, w.title, w.description, w.property_address 
        FROM booking_requests b
        JOIN work_orders w ON b.work_order_id = w.id
@@ -452,6 +482,36 @@ const submitPublicBooking = async (req, res, next) => {
 
     if (bookingRows.length > 0) {
       const b = bookingRows[0];
+      const isExpired = b.booking_status === 'EXPIRED' || (b.expires_at && new Date(b.expires_at) < new Date() && b.booking_status === 'WAITING_FOR_BOOKING');
+      if (isExpired) {
+        await connection.rollback();
+        connection.release();
+        return res.status(410).json({
+          success: false,
+          state: 'EXPIRED_TOKEN',
+          message: 'This booking link has expired. Please contact your property manager to receive a new link.',
+        });
+      }
+      if (b.booking_status === 'CANCELLED') {
+        await connection.rollback();
+        connection.release();
+        return res.status(410).json({
+          success: false,
+          state: 'REVOKED_TOKEN',
+          message: 'This booking link has been cancelled or deactivated.',
+        });
+      }
+      const isReschedule = Boolean(req.body.isReschedule || req.body.is_reschedule);
+      if (b.booking_status === 'BOOKED' && ['Jobs', 'Completed Jobs', 'Invoiced', 'Invoice'].includes(b.pipeline_stage) && !isReschedule) {
+        await connection.rollback();
+        connection.release();
+        const existingDate = b.booked_date ? String(b.booked_date).split('T')[0] : '';
+        return res.status(409).json({
+          success: false,
+          alreadyBooked: true,
+          message: `This appointment has already been booked (${existingDate} ${b.booked_time_slot || ''}). Only one tenant booking is needed — please refresh to view the confirmed appointment.`,
+        });
+      }
       workOrderId = b.work_order_id;
       requestId = b.request_id;
       assignedStaffId = b.assigned_staff_id || b.assignment_preference_staff_id;
@@ -509,16 +569,44 @@ const submitPublicBooking = async (req, res, next) => {
       });
     }
 
-    // Extract preferred or selected staff from request body if passed
+    // Extract preferred or selected staff from request body if passed (aligned with getPublicBookingAvailableSlots)
+    const allowedStaffNums = assignedStaffIds
+      .map((id) => parseInt(String(id).replace(/^(stf-|usr-)/i, ''), 10))
+      .filter((n) => !isNaN(n));
+
     const staffIdFromBody = req.body.assignedStaffId || req.body.assigned_staff_id;
     if (staffIdFromBody && staffIdFromBody !== 'ANY') {
-      const parsedId = parseInt(String(staffIdFromBody).replace('stf-', ''), 10);
-      if (!isNaN(parsedId)) assignedStaffId = parsedId;
+      const parsedId = parseInt(String(staffIdFromBody).replace(/^(stf-|usr-)/i, ''), 10);
+      if (!isNaN(parsedId)) {
+        if (allowedStaffNums.length > 0 && !allowedStaffNums.includes(parsedId)) {
+          // Allow fallback contractor ONLY when single-allocated contractor has 0 slots on dateVal (mirrors getPublicBookingAvailableSlots)
+          let fallbackAllowed = false;
+          if (!requiresMultiple && allowedStaffNums.length === 1) {
+            const primaryAvail = await calculateStaffAvailableSlots(allowedStaffNums[0], dateVal, durationHours, connection);
+            if (!primaryAvail.availableSlots || primaryAvail.availableSlots.length === 0) {
+              const [activeTarget] = await connection.query(
+                `SELECT sp.id FROM staff_profiles sp JOIN users u ON sp.user_id = u.id WHERE sp.id = ? AND u.role = 'MAINTENANCE_STAFF' AND (u.is_active = 1 OR u.is_active IS NULL)`,
+                [parsedId]
+              );
+              fallbackAllowed = activeTarget.length > 0;
+            }
+          }
+          if (!fallbackAllowed) {
+            await connection.rollback();
+            connection.release();
+            return res.status(403).json({
+              success: false,
+              message: 'This time slot is not available for the assigned technician. Please choose another available slot.',
+            });
+          }
+        }
+        assignedStaffId = parsedId;
+      }
     }
 
-    // If still no specific staff chosen, resolve from eligible candidates
+    // If still no specific staff chosen (or single allocated contractor has 0 slots on dateVal), resolve from eligible candidates
     if (!assignedStaffId) {
-      let candidateIds = assignedStaffIds;
+      let candidateIds = allowedStaffNums;
       if (candidateIds.length === 0) {
         // Open to any active maintenance contractor
         const [allStaff] = await connection.query(
@@ -543,20 +631,54 @@ const submitPublicBooking = async (req, res, next) => {
       connection.release();
       return res.status(400).json({
         success: false,
-        message: `Booking Rejected: No available contractor found for slot '${slotVal}' on ${dateVal}. Please choose another slot.`,
+        message: `No technician is available for '${slotVal}' on ${dateVal}. Please choose another time slot or date.`,
       });
     }
 
-    // Validate Slot Availability for assigned staff
-    const availabilityResult = await calculateStaffAvailableSlots(assignedStaffId, dateVal, durationHours, connection);
-    const matchedSlot = findMatchingSlot(availabilityResult.availableSlots, slotVal);
+    // Validate Slot Availability (for Team Jobs check ALL required staff; otherwise check assignedStaffId + single-staff fallback)
+    let availabilityResult = await calculateStaffAvailableSlots(assignedStaffId, dateVal, durationHours, connection);
+    let matchedSlot = findMatchingSlot(availabilityResult.availableSlots, slotVal);
+
+    if (!matchedSlot && !requiresMultiple && allowedStaffNums.length === 1 && assignedStaffId === allowedStaffNums[0]) {
+      const primaryHasAny = availabilityResult.availableSlots && availabilityResult.availableSlots.length > 0;
+      if (!primaryHasAny) {
+        const [otherStaff] = await connection.query(
+          `SELECT sp.id FROM staff_profiles sp JOIN users u ON sp.user_id = u.id WHERE u.role = 'MAINTENANCE_STAFF' AND (u.is_active = 1 OR u.is_active IS NULL) AND sp.id != ?`,
+          [assignedStaffId]
+        );
+        for (const s of otherStaff) {
+          const altAvail = await calculateStaffAvailableSlots(s.id, dateVal, durationHours, connection);
+          const altMatch = findMatchingSlot(altAvail.availableSlots, slotVal);
+          if (altMatch) {
+            assignedStaffId = s.id;
+            availabilityResult = altAvail;
+            matchedSlot = altMatch;
+            break;
+          }
+        }
+      }
+    }
+
+    if (matchedSlot && requiresMultiple && allowedStaffNums.length > 1) {
+      for (const teamStaffId of allowedStaffNums) {
+        if (teamStaffId === assignedStaffId) continue;
+        const teamAvail = await calculateStaffAvailableSlots(teamStaffId, dateVal, durationHours, connection);
+        if (!findMatchingSlot(teamAvail.availableSlots, slotVal)) {
+          matchedSlot = null;
+          availabilityResult = {
+            reason: 'One or more required team technicians are no longer available for this slot. Please choose another slot.',
+          };
+          break;
+        }
+      }
+    }
 
     if (!matchedSlot) {
       await connection.rollback();
       connection.release();
       return res.status(400).json({
         success: false,
-        message: availabilityResult.reason || `Booking Rejected: Time slot '${slotVal}' on ${dateVal} is not available (Outside shift, technician is off, or already booked).`,
+        message: availabilityResult.reason || `The time slot '${slotVal}' on ${dateVal} is no longer available. Please choose another slot.`,
       });
     }
 
@@ -565,16 +687,14 @@ const submitPublicBooking = async (req, res, next) => {
     const canonicalSlot = matchedSlot.timeSlot || slotVal;
 
     // ── Hard anti-double-booking guard ──────────────────────────────────────
-    // A MySQL named lock serializes any concurrent booking-confirmations for the
-    // same technician/date/slot. The check below runs as a locking (FOR UPDATE)
-    // read, which — unlike the plain SELECT in calculateStaffAvailableSlots —
-    // always sees the latest committed row, so a slot another tenant grabbed a
-    // split-second earlier is reliably caught instead of both writes racing through.
+    // A MySQL named lock per technician+date serializes any concurrent booking
+    // confirmations so overlapping slots (e.g. 09:00-10:30 vs 10:00-11:00) cannot
+    // race past each other. The overlap check runs as a locking (FOR UPDATE) read.
     const finalStaffIds = (requiresMultiple && assignedStaffIds.length > 1) ? assignedStaffIds : [assignedStaffId];
     const staffIdsToGuard = [...new Set(finalStaffIds)].sort((a, b) => a - b);
     const acquiredLockKeys = [];
     for (const sId of staffIdsToGuard) {
-      const key = `booking_${sId}_${dateVal}_${canonicalSlot}`.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 64);
+      const key = `booking_${sId}_${dateVal}`.replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 64);
       const [[lockRow]] = await connection.query('SELECT GET_LOCK(?, 10) as acquired', [key]);
       if (lockRow?.acquired !== 1) {
         for (const heldKey of acquiredLockKeys) {
@@ -592,18 +712,16 @@ const submitPublicBooking = async (req, res, next) => {
       bookingLockKey = acquiredLockKeys;
     }
 
-    const staffConflictConditions = staffIdsToGuard
-      .map(() => '(assigned_staff_id = ? OR (assigned_staff_ids IS NOT NULL AND JSON_CONTAINS(assigned_staff_ids, CAST(? AS CHAR), "$")))')
-      .join(' OR ');
-    const staffConflictParams = staffIdsToGuard.flatMap(sId => [sId, sId]);
-
-    const [conflictRows] = await connection.query(
-      `SELECT id FROM work_orders
-       WHERE scheduled_date = ? AND scheduled_time_slot = ? AND id != ?
-         AND (pipeline_stage IS NULL OR pipeline_stage NOT IN ('Cancelled', 'Jobs Waiting Booking', 'Jobs Awaiting Booking', 'Waiting Job Booking'))
-         AND (${staffConflictConditions})
-       FOR UPDATE`,
-      [dateVal, canonicalSlot, workOrderId, ...staffConflictParams]
+    const canonicalRange = parseSlotRange(canonicalSlot) || {
+      start: timeToMinutes(matchedSlot.startTime),
+      end: timeToMinutes(matchedSlot.startTime) + Math.round(durationHours * 60),
+    };
+    const conflictRows = await findStaffOverlappingJobs(
+      staffIdsToGuard,
+      dateVal,
+      canonicalRange.start,
+      canonicalRange.end,
+      { excludeJobId: workOrderId, connection, forUpdate: true }
     );
 
     if (conflictRows.length > 0) {
@@ -620,9 +738,10 @@ const submitPublicBooking = async (req, res, next) => {
     }
 
     if (requestId) {
+      const bookedByPhone = (req.body.bookedByPhone || req.body.booked_by_phone || req.body.contactPhone || '').toString().trim() || null;
       await connection.query(
-        'UPDATE booking_requests SET booked_date = ?, booked_time_slot = ?, status = ?, booked_at = NOW() WHERE id = ?',
-        [dateVal, canonicalSlot, 'BOOKED', requestId]
+        'UPDATE booking_requests SET booked_date = ?, booked_time_slot = ?, status = ?, booked_by_phone = COALESCE(?, booked_by_phone), booked_at = NOW() WHERE id = ?',
+        [dateVal, canonicalSlot, 'BOOKED', bookedByPhone, requestId]
       );
     }
 
@@ -1166,10 +1285,124 @@ const getPublicJobCompletionReport = async (req, res, next) => {
   }
 };
 
+// @desc    Cancel/Release Confirmed Appointment by Public Token (NO LOGIN REQUIRED)
+// @route   POST /api/v1/public/booking/:token/cancel
+// @access  Public (No Auth Token Required)
+const cancelPublicBooking = async (req, res, next) => {
+  const connection = await pool.getConnection();
+  try {
+    const { token } = req.params;
+    const reasonText = (req.body?.reason || '').toString().trim() || 'Tenant cancelled via self-booking link';
+
+    await connection.beginTransaction();
+
+    const [bookingRows] = await connection.query(
+      `SELECT b.id AS request_id, b.work_order_id, b.status AS booking_status, b.expires_at,
+              w.id, w.job_number, w.title, w.scheduled_date, w.scheduled_time_slot, w.pipeline_stage
+       FROM booking_requests b
+       JOIN work_orders w ON b.work_order_id = w.id
+       WHERE b.secure_token = ? FOR UPDATE`,
+      [token]
+    );
+
+    if (bookingRows.length === 0) {
+      await connection.rollback();
+      connection.release();
+      return res.status(404).json({
+        success: false,
+        state: 'INVALID_TOKEN',
+        message: 'Invalid or expired secure booking token.',
+      });
+    }
+
+    const row = bookingRows[0];
+    if (['Completed Jobs', 'Invoiced', 'Invoice', 'Cancelled'].includes(row.pipeline_stage)) {
+      await connection.rollback();
+      connection.release();
+      return res.status(400).json({
+        success: false,
+        message: `Cannot cancel a job that is already in stage "${row.pipeline_stage}".`,
+      });
+    }
+
+    await connection.query(
+      `UPDATE work_orders SET
+        previous_appointment_date = scheduled_date,
+        previous_appointment_time = scheduled_time_slot,
+        scheduled_date = NULL,
+        scheduled_time_slot = NULL,
+        cancellation_type = 'TENANT_CANCELLED',
+        cancellation_reason = ?,
+        cancelled_at = NOW(),
+        pipeline_stage = 'Jobs Waiting Booking'
+       WHERE id = ?`,
+      [reasonText, row.work_order_id]
+    );
+
+    await connection.query(
+      `UPDATE booking_requests SET
+        status = 'WAITING_FOR_BOOKING',
+        booked_date = NULL,
+        booked_time_slot = NULL,
+        booked_at = NULL,
+        booked_by_phone = NULL
+       WHERE id = ?`,
+      [row.request_id]
+    );
+
+    try {
+      await connection.query(
+        `INSERT INTO appointment_history (
+          work_order_id, action_type, previous_date, previous_time,
+          cancellation_type, reason, performed_by_role, notes
+        ) VALUES (?, 'CANCELLATION', ?, ?, 'TENANT_CANCELLED', ?, 'TENANT', ?)`,
+        [
+          row.work_order_id,
+          row.scheduled_date ? String(row.scheduled_date).substring(0, 10) : null,
+          row.scheduled_time_slot || null,
+          reasonText,
+          'Tenant cancelled appointment via public booking link; slot released.',
+        ]
+      );
+    } catch {}
+
+    const [admins] = await connection.query("SELECT id FROM users WHERE role IN ('OFFICE_ADMIN', 'OFFICE_TEAM')");
+    for (const admin of admins) {
+      await notificationService.createNotification({
+        recipientUserId: admin.id,
+        recipientRole: 'OFFICE_ADMIN',
+        type: 'TENANT_CANCELLED',
+        title: `Appointment Cancelled by Tenant (#${row.job_number || row.work_order_id})`,
+        message: `Tenant cancelled appointment for "${row.title}". Reason: ${reasonText}. Slot released and moved back to Jobs Waiting Booking.`,
+        relatedEntityType: 'work_orders',
+        relatedEntityId: row.work_order_id,
+        actionUrl: '/admin/pipeline?stage=Jobs Waiting Booking',
+        channels: ['IN_APP'],
+        skipWebhook: true,
+      }, connection).catch(() => {});
+    }
+
+    await connection.commit();
+    connection.release();
+
+    syncWorkOrderToAsana(row.work_order_id).catch(() => {});
+
+    return res.status(200).json({
+      success: true,
+      message: 'Appointment cancelled and calendar slot released. You can select a new slot anytime using this link.',
+    });
+  } catch (err) {
+    await connection.rollback().catch(() => {});
+    connection.release();
+    next(err);
+  }
+};
+
 module.exports = {
   getPublicRequestByToken,
   submitPublicQuoteUpload,
   submitPublicBooking,
+  cancelPublicBooking,
   generatePublicRequestLink,
   getPublicJobCompletionReport,
 };

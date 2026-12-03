@@ -10,10 +10,12 @@ const { syncWorkOrderToAsana } = require('../services/asana.service');
 // Resilient loader for work reference builder with standalone fallback
 let buildWorkReference;
 let extractReferenceFromText;
+let addressesMatchForDedup;
 try {
   const wr = require('../utils/workReference');
   buildWorkReference = wr.buildWorkReference;
   extractReferenceFromText = wr.extractReferenceFromText;
+  addressesMatchForDedup = wr.addressesMatchForDedup;
 } catch (e) {
   // Standalone fallback in case utils/workReference.js is not yet present on remote deployment
   const SECOND_LEVEL_LABELS = new Set(['co', 'com', 'org', 'net', 'ac', 'gov', 'ltd', 'plc', 'me', 'sch', 'nhs', 'police', 'mod']);
@@ -85,12 +87,12 @@ try {
     issueText = issueText.replace(/\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b/gi, ' ').replace(/^works?\s+orders?\s*[-:]?\s*/i, '').replace(/^maintenance\s+request\s*[-:]?\s*/i, '').replace(/^job\s+request\s*[-:]?\s*/i, '').replace(/^\s*[-:/|]+\s*/, '').trim();
     let words = summariseJob(issueText, 4);
     if (!words || words.length < 2) words = 'Maintenance Request';
-    const middle = [domain, postcode].filter(Boolean).join('-');
     let head = '';
-    if (ref && middle) head = `${ref}/${middle}`;
+    if (ref && domain) head = `${ref} / ${domain}`;
     else if (ref) head = ref;
-    else if (middle) head = middle;
-    const result = head ? `${head} - ${words}` : words;
+    else if (domain) head = domain;
+    else if (defaultJobNumber) head = defaultJobNumber.toString().trim();
+    const result = [head, postcode, words].filter(Boolean).join(' - ');
     return result.slice(0, 255);
   };
 }
@@ -135,9 +137,9 @@ const handleIncomingEmailQuote = async (req, res) => {
 
     // 1. Mandatory Fields Validation (P0-2 & P0-10)
     const normalizedTitle = (title || subject || description || 'Maintenance Request').trim().slice(0, 150);
-    const normalizedResName = (resident_name || '').trim();
-    const normalizedPhone = (contact_phone || '').trim();
-    const normalizedAddress = (property_address || '').trim();
+    let normalizedResName = (resident_name || '').trim();
+    let normalizedPhone = (contact_phone || '').trim();
+    let normalizedAddress = (property_address || '').trim();
     const normalizedDesc = (description || '').trim();
     const normalizedSenderEmail = (original_sender_email || '').trim();
     const rawRefId = (reference_id || '').trim();
@@ -194,6 +196,21 @@ const handleIncomingEmailQuote = async (req, res) => {
       });
     }
 
+    // Tightened Safety Gate: Reject newsletters, marketing, auto-replies, and payment/invoice notices
+    const nonWorkOrderNoticePatterns = [
+      /\b(newsletter|unsubscribe|view\s+in\s+browser|marketing\s+update|promotional\s+offer)\b/i,
+      /\b(out\s+of\s+office|automatic\s+reply|auto-?reply|delivery\s+status\s+notification|undeliverable)\b/i,
+      /\b(invoice\s+(attached|enclosed|due|overdue|reminder)|direct\s+debit|payment\s+notice|overpayment)\b/i
+    ];
+    const isNonWorkOrderNotice = nonWorkOrderNoticePatterns.some(p => p.test(normalizedTitle) || p.test(normalizedDesc) || p.test(subject || ''));
+    if (isNonWorkOrderNotice) {
+      console.warn(`[Webhook Quotes] 🛑 Rejected non-work-order notice/newsletter/auto-reply: "${normalizedTitle}" from ${normalizedSenderEmail}`);
+      return res.status(422).json({
+        success: false,
+        message: 'Rejected: Email is a newsletter, auto-reply, or payment/invoice notice, not a maintenance work order.',
+      });
+    }
+
     if (!normalizedTitle) {
       return res.status(400).json({
         success: false,
@@ -239,6 +256,55 @@ const handleIncomingEmailQuote = async (req, res) => {
         workOrderId: existingWo[0].id,
         jobNumber: existingWo[0].job_number,
         message: 'Duplicate webhook. Work order already exists for this email reference.',
+      });
+    }
+
+    // 2b. 30-Day Property Address Duplicate Check (env ADDRESS_DEDUP_DAYS, default 30)
+    // If a work order was already created for this property within the window, skip creation
+    // and return skipped:true so n8n leaves the email UNREAD for manual processing.
+    const dedupDays = Math.max(1, parseInt(process.env.ADDRESS_DEDUP_DAYS || '30', 10) || 30);
+    const [recentPropertyJobs] = await pool.query(
+      `SELECT id, job_number, property_address
+       FROM work_orders
+       WHERE created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
+         AND (pipeline_stage IS NULL OR pipeline_stage != 'Cancelled')
+         AND property_address IS NOT NULL`,
+      [dedupDays]
+    );
+    const matchFn = typeof addressesMatchForDedup === 'function'
+      ? addressesMatchForDedup
+      : (a, b) => String(a || '').toLowerCase().replace(/[^a-z0-9]/g, '') === String(b || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const recentMatch = recentPropertyJobs.find((row) => matchFn(normalizedAddress, row.property_address));
+    if (recentMatch) {
+      console.log(`[Webhook Quotes] ⏭ Skipped recent-property email (${dedupDays}d window): matches Job #${recentMatch.job_number} at "${recentMatch.property_address}"`);
+      // Flag for office manual review via non-blocking in-app notification
+      (async () => {
+        try {
+          const notificationService = require('../services/notification.service');
+          const [admins] = await pool.query("SELECT id FROM users WHERE role IN ('OFFICE_ADMIN', 'OFFICE_TEAM')");
+          for (const admin of admins) {
+            await notificationService.createNotification({
+              recipientUserId: admin.id,
+              recipientRole: 'OFFICE_ADMIN',
+              type: 'DUPLICATE_EMAIL_UNREAD',
+              title: `Duplicate Property Email Left Unread (#${recentMatch.job_number})`,
+              message: `Inbound email for "${normalizedAddress}" matched existing work order #${recentMatch.job_number} within ${dedupDays} days and was left UNREAD for manual processing.`,
+              relatedEntityType: 'work_orders',
+              relatedEntityId: recentMatch.id,
+              actionUrl: '/admin/pipeline',
+              channels: ['IN_APP'],
+              skipWebhook: true,
+            }).catch(() => {});
+          }
+        } catch {}
+      })();
+      return res.status(200).json({
+        success: true,
+        skipped: true,
+        reason: 'ADDRESS_RECENT_WORK_ORDER',
+        existingWorkOrderId: recentMatch.id,
+        existingJobNumber: recentMatch.job_number,
+        message: `Skipped: Work order #${recentMatch.job_number} already exists for this property within the last ${dedupDays} days. Left unread for manual processing.`,
       });
     }
 

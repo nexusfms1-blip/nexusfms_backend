@@ -5,6 +5,7 @@ const {
   getPublicRequestByToken,
   submitPublicQuoteUpload,
   submitPublicBooking,
+  cancelPublicBooking,
   generatePublicRequestLink,
   getPublicJobCompletionReport,
 } = require('../controllers/public.controller');
@@ -17,6 +18,7 @@ router.get('/request/:token', getPublicRequestByToken);
 router.get('/booking/:token/available-slots', getPublicBookingAvailableSlots);
 router.post('/quote-request/:token/upload', upload.array('mediaFiles', 10), submitPublicQuoteUpload);
 router.post('/booking/:token/confirm', submitPublicBooking);
+router.post('/booking/:token/cancel', cancelPublicBooking);
 router.get('/jobs/:id/report', getPublicJobCompletionReport);
 
 // Protected Admin Endpoint to Generate Public Links

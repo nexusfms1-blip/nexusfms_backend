@@ -6,7 +6,11 @@ const { pool } = require('../config/db');
 const getDashboardStats = async (req, res, next) => {
   try {
     const isStaff = req.user && req.user.role === 'MAINTENANCE_STAFF';
-    const staffId = isStaff ? (req.user.staffProfileId || -1) : null;
+    let staffId = null;
+    if (isStaff) {
+      const parsedStaffId = parseInt(req.user.staffProfileId, 10);
+      staffId = Number.isInteger(parsedStaffId) ? parsedStaffId : -1;
+    }
     const staffFilter = isStaff ? `WHERE assigned_staff_id = ${staffId}` : '';
     const staffFilterAnd = isStaff ? `AND assigned_staff_id = ${staffId}` : '';
     const staffFilterWhereAnd = isStaff ? `WHERE assigned_staff_id = ${staffId} AND` : 'WHERE';
