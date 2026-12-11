@@ -48,9 +48,9 @@ const upload = multer({
   limits: { fileSize: 25 * 1024 * 1024 }, // 25 MB max limit
 });
 
-// Protect all template routes: JWT + Office Admin only
+// Protect all template routes: JWT + Office Admin or Office Team
 router.use(authenticateToken);
-router.use(authorizeRoles('OFFICE_ADMIN'));
+router.use(authorizeRoles('OFFICE_ADMIN', 'OFFICE_TEAM'));
 
 // Wraps multer so upload errors (wrong type / too large) return a clean 400 instead of a 500
 const handleUpload = (req, res, next) => {

@@ -4,6 +4,7 @@
  */
 
 const { normalizePhoneNumber } = require('../utils/phoneNormalizer');
+const { shouldAllowExternalWebhooks } = require('../config/runtimeSafety');
 
 const getFrontendBaseUrl = () => {
   const url = process.env.FRONTEND_URL || process.env.VITE_PUBLIC_APP_URL || process.env.PUBLIC_APP_URL || 'https://nexus-fms.netlify.app';
@@ -13,6 +14,20 @@ const getFrontendBaseUrl = () => {
 const recentTaskAssignedEvents = new Map();
 
 const dispatchN8NWebhook = async (eventType, payload) => {
+  // Safety Guard: Block live N8N webhook calls in local development unless explicitly enabled
+  const webhookCheck = shouldAllowExternalWebhooks(process.env);
+  if (!webhookCheck.allowed) {
+    console.log(`[N8N_WEBHOOK_MOCK] 🛡️ Blocked external webhook "${eventType}" (${webhookCheck.reason})`);
+    return {
+      success: true,
+      mode: 'mock',
+      mocked: true,
+      blocked: true,
+      event: eventType,
+      reason: webhookCheck.reason,
+    };
+  }
+
   const n8nWebhookUrl = process.env.N8N_WEBHOOK_URL;
 
   let formattedPayload = payload ? { ...payload } : {};

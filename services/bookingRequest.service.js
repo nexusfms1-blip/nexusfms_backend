@@ -31,11 +31,18 @@ const triggerAutoBookingRequest = async (workOrderId, force = false) => {
 
     const propertyAddress = job.property_address || '';
 
-    // 2. Resolve secure token (preserve existing token so previous links sent to the tenant remain functional)
+    // 2. Resolve secure token & check existing active booking request state
+    // (preserve existing token so previous links sent to the tenant remain functional)
     const [existingBooking] = await pool.query(
-      'SELECT secure_token FROM booking_requests WHERE work_order_id = ?',
+      'SELECT secure_token, status, created_at, updated_at, last_reminder_at FROM booking_requests WHERE work_order_id = ?',
       [workOrderId]
     );
+    const hadActiveWaitingBooking =
+      existingBooking.length > 0 && existingBooking[0].status === 'WAITING_FOR_BOOKING';
+    const lastBookingSmsRaw = hadActiveWaitingBooking
+      ? (existingBooking[0].last_reminder_at || existingBooking[0].updated_at || existingBooking[0].created_at)
+      : null;
+
     const token = existingBooking.length > 0 && existingBooking[0].secure_token
       ? existingBooking[0].secure_token
       : crypto.randomBytes(32).toString('hex');
@@ -61,13 +68,15 @@ const triggerAutoBookingRequest = async (workOrderId, force = false) => {
     const frontendBase = (process.env.FRONTEND_URL || process.env.VITE_PUBLIC_APP_URL || process.env.PUBLIC_APP_URL || 'https://nexus-fms.netlify.app').replace(/\/$/, '');
     const bookingLink = `${frontendBase}/public/book-appointment/${token}`;
 
-    // SPAM PREVENTION GUARD:
-    // If tenant was already contacted within the last 4 hours (e.g. admin moving calendar slots or editing details),
-    // do NOT fire duplicate SMS messages unless force is explicitly requested (e.g. manual 'Resend SMS' button).
-    if (job.tenant_contacted_at && !force) {
-      const hoursSinceContact = (Date.now() - new Date(job.tenant_contacted_at).getTime()) / (1000 * 60 * 60);
-      if (hoursSinceContact < 4) {
-        console.log(`[BookingRequestService] 🛑 Anti-Spam: Suppressed duplicate booking SMS for Job #${workOrderId} (contacted ${hoursSinceContact.toFixed(1)}h ago).`);
+    // BOOKING-SCOPED ANTI-SPAM GUARD:
+    // Only suppress if an ACTIVE booking request SMS was already sent within the last 4 hours.
+    // Never suppress because of a prior Quote Photo Request (work_orders.tenant_contacted_at),
+    // so moving a job from Quotes -> Jobs Waiting Booking always sends the booking link immediately.
+    if (lastBookingSmsRaw && !force) {
+      const parsedLastMs = Date.parse(String(lastBookingSmsRaw).replace(' ', 'T') + (String(lastBookingSmsRaw).includes('Z') ? '' : 'Z'));
+      const hoursSinceBookingSms = Number.isNaN(parsedLastMs) ? Infinity : (Date.now() - parsedLastMs) / (1000 * 60 * 60);
+      if (hoursSinceBookingSms >= 0 && hoursSinceBookingSms < 4) {
+        console.log(`[BookingRequestService] 🛑 Anti-Spam: Suppressed duplicate booking SMS for Job #${workOrderId} (booking SMS sent ${hoursSinceBookingSms.toFixed(1)}h ago).`);
         return {
           success: true,
           token,
@@ -81,14 +90,19 @@ const triggerAutoBookingRequest = async (workOrderId, force = false) => {
 
     // GUARD: Never send booking SMS if:
     // 1. residentPhone is a UK landline (e.g. 01902... or 0121...)
-    // 2. residentPhone cannot receive SMS
+    // 2. residentPhone cannot receive SMS (e.g. non-numeric text like 'COLLECTKEYS')
     // 3. residentName is equal to the manager's name (e.g. Danielle Wheeler)
     const isLandline = isUKLandline(residentPhone);
     const recipientPhones = collectSmsRecipients(job);
     const isManager = residentName && job.manager_name && residentName.toLowerCase().trim() === job.manager_name.toLowerCase().trim();
 
     if (recipientPhones.length === 0 || isManager) {
-      console.warn(`[BookingRequestService] ⚠️ SMS booking request suppressed for Job #${workOrderId}: residentPhone='${residentPhone}' (landline=${isLandline}), residentName='${residentName}' (isManager=${isManager}). Waiting for tenant mobile.`);
+      const skipReason = isLandline
+        ? 'UK landline detected (SMS requires mobile number)'
+        : isManager
+          ? 'Resident matches Property Manager'
+          : 'No valid mobile phone number available for SMS';
+      console.warn(`[BookingRequestService] ⚠️ SMS booking request suppressed for Job #${workOrderId}: residentPhone='${residentPhone}' (${skipReason}).`);
       return {
         success: true,
         token,
@@ -97,7 +111,8 @@ const triggerAutoBookingRequest = async (workOrderId, force = false) => {
         recipientPhones: [],
         residentEmail,
         smsSkipped: true,
-        reason: isLandline ? 'Landline detected' : isManager ? 'Matches manager' : 'Cannot receive SMS'
+        reason: skipReason,
+        warning: `Booking link generated, but SMS was NOT sent: ${skipReason}.`
       };
     }
 

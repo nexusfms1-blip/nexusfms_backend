@@ -203,14 +203,20 @@ const notificationService = {
         }
       }
 
+      let smsDeliveredViaTwilio = false;
       if (channels.includes('SMS') && contactPhone) {
         if (isUKLandline(contactPhone)) {
           console.warn(`[NotificationService] ⚠️ SMS dispatch skipped for ${contactPhone}: UK landline detected. SMS can only be delivered to mobile numbers.`);
         } else {
           try {
+            let smsResult = null;
             await this._processChannelDelivery(db, notificationId, 'SMS', contactPhone, async () => {
-              return await sendSms({ to: contactPhone, message: finalMessage });
+              smsResult = await sendSms({ to: contactPhone, message: finalMessage });
+              return smsResult;
             }, relatedEntityType === 'work_orders' ? relatedEntityId : null);
+            if (smsResult && smsResult.success && smsResult.provider === 'TWILIO') {
+              smsDeliveredViaTwilio = true;
+            }
           } catch (e) {
             console.warn('[NotificationService] SMS delivery failed:', e.message);
           }
@@ -229,6 +235,11 @@ const notificationService = {
 
       // Never send external webhooks for internal admin pipeline movements
       if (type === 'PIPELINE_UPDATE' || type === 'PIPELINE_STAGE_UPDATED') {
+        skipWebhook = true;
+      }
+
+      // Prevent duplicate / conflicting N8N SMS when direct Twilio already delivered a tenant-only SMS link
+      if (isTenantSmsOnlyAction && smsDeliveredViaTwilio) {
         skipWebhook = true;
       }
 

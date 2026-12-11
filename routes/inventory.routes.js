@@ -11,9 +11,9 @@ const {
   restockItem,
 } = require('../controllers/inventory.controller');
 
-// All inventory routes require authentication and OFFICE_ADMIN role
+// All inventory routes require authentication and OFFICE_ADMIN or OFFICE_TEAM role
 router.use(authenticateToken);
-router.use(authorizeRoles('OFFICE_ADMIN'));
+router.use(authorizeRoles('OFFICE_ADMIN', 'OFFICE_TEAM'));
 
 router.route('/')
   .get(getInventoryItems)

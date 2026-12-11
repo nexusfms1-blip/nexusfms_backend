@@ -43,10 +43,15 @@ const formatJobRow = (r, role) => {
     parsedStaffIds = [r.assigned_staff_id];
   }
 
+  const maskedStage =
+    userRole === 'MAINTENANCE_STAFF' && ['Invoiced', 'Invoice'].includes(r.pipeline_stage)
+      ? 'Completed Jobs'
+      : r.pipeline_stage;
+
   const job = {
     id: r.id,
     jobNumber: r.job_number,
-    section: r.pipeline_stage,
+    section: maskedStage,
     title: r.title,
     tenantId: r.resident_id || null,
     tenantName: r.live_resident_name || r.resident_name,
@@ -57,6 +62,7 @@ const formatJobRow = (r, role) => {
     durationHours: parseFloat(r.duration_hours || 1.5),
     assignedStaffId: r.assigned_staff_id || null,
     assignedStaffIds: parsedStaffIds,
+    requiresMultipleContractors: Boolean(r.requires_multiple_contractors),
     assignedStaffCode: r.staff_code || (r.assigned_staff_id ? `STF-${100 + r.assigned_staff_id}` : null),
     assignedStaffName: r.staff_name || null,
     assignedStaffColor: r.staff_color || '#009bf2',
@@ -95,10 +101,12 @@ const getCalendar = async (req, res, next) => {
       }
     }
 
-    // 2. Build Work Orders Query
+    // 2. Build Work Orders Query (COALESCE with booking_requests for consistent scheduled dates)
     let sql = `
       SELECT 
         w.*,
+        COALESCE(w.scheduled_date, b.booked_date) as scheduled_date,
+        COALESCE(w.scheduled_time_slot, b.booked_time_slot) as scheduled_time_slot,
         r.full_name as live_resident_name,
         r.phone as live_contact_phone,
         r.email as live_contact_email,
@@ -110,38 +118,46 @@ const getCalendar = async (req, res, next) => {
       LEFT JOIN residents r ON w.resident_id = r.id
       LEFT JOIN staff_profiles sp ON w.assigned_staff_id = sp.id
       LEFT JOIN users u ON sp.user_id = u.id
-      WHERE w.scheduled_date IS NOT NULL
+      LEFT JOIN booking_requests b ON w.id = b.work_order_id
+      WHERE COALESCE(w.scheduled_date, b.booked_date) IS NOT NULL
     `;
 
     const queryParams = [];
 
-    // Filter by Staff ID
+    // Filter by Staff ID / Role Isolation
     if (req.user.role === 'MAINTENANCE_STAFF') {
-      sql += ' AND (w.assigned_staff_id = ? AND ? IS NOT NULL)';
-      queryParams.push(staffProfileId, staffProfileId);
-    } else if (staffId && staffId !== 'ALL') {
-      const cleanId = parseInt(String(staffId).replace(/^(stf-|usr-)/, ''), 10);
-      sql += ' AND (w.assigned_staff_id = ? OR (w.assigned_staff_ids IS NOT NULL AND JSON_CONTAINS(w.assigned_staff_ids, CAST(? AS CHAR), "$")))';
-      queryParams.push(cleanId, cleanId);
+      sql += ' AND ((w.assigned_staff_id = ? OR (w.assigned_staff_ids IS NOT NULL AND JSON_CONTAINS(w.assigned_staff_ids, CAST(? AS CHAR), "$"))) AND ? IS NOT NULL)';
+      queryParams.push(staffProfileId, staffProfileId, staffProfileId);
+    } else {
+      if (req.user.role === 'OFFICE_TEAM') {
+        // Keep Office Team visibility consistent with GET /api/v1/jobs (no Invoice stage)
+        sql += " AND (w.pipeline_stage IS NULL OR w.pipeline_stage NOT IN ('Invoiced', 'Invoice'))";
+      }
+      if (staffId && staffId !== 'ALL') {
+        const cleanId = parseInt(String(staffId).replace(/^(stf-|usr-)/, ''), 10);
+        sql += ' AND (w.assigned_staff_id = ? OR (w.assigned_staff_ids IS NOT NULL AND JSON_CONTAINS(w.assigned_staff_ids, CAST(? AS CHAR), "$")))';
+        queryParams.push(cleanId, cleanId);
+      }
     }
 
     // Filter by Date Range
     if (start && start.trim() !== '') {
-      sql += ' AND w.scheduled_date >= ?';
+      sql += ' AND COALESCE(w.scheduled_date, b.booked_date) >= ?';
       queryParams.push(start.trim());
     }
     if (end && end.trim() !== '') {
-      sql += ' AND w.scheduled_date <= ?';
+      sql += ' AND COALESCE(w.scheduled_date, b.booked_date) <= ?';
       queryParams.push(end.trim());
     }
 
-    sql += ' ORDER BY w.scheduled_date ASC, w.scheduled_time_slot ASC';
+    sql += ' ORDER BY COALESCE(w.scheduled_date, b.booked_date) ASC, COALESCE(w.scheduled_time_slot, b.booked_time_slot) ASC';
 
     // 3. Parallel Query Execution for Staff and Jobs
     const [[staffRows], [jobRows]] = await Promise.all([
       pool.query(`
         SELECT 
           COALESCE(sp.id, u.id) as profile_id,
+          u.id as user_id,
           COALESCE(sp.staff_code, CONCAT('STF-', 100 + u.id)) as staff_code,
           COALESCE(sp.role_title, 'Maintenance Technician') as role_title,
           COALESCE(sp.color_hex, '#009bf2') as color_hex,
@@ -155,6 +171,7 @@ const getCalendar = async (req, res, next) => {
         FROM users u
         LEFT JOIN staff_profiles sp ON u.id = sp.user_id
         WHERE u.role = 'MAINTENANCE_STAFF'
+          AND (u.is_active = 1 OR u.is_active IS NULL)
         ORDER BY sp.created_at ASC
       `),
       pool.query(sql, queryParams)
@@ -171,6 +188,7 @@ const getCalendar = async (req, res, next) => {
       }
       return {
         id: s.profile_id,
+        userId: s.user_id,
         staffCode: s.staff_code,
         name: s.name,
         email: s.email,

@@ -12,6 +12,17 @@ const {
 // @access  Private (JWT Required)
 const getBookingRequests = async (req, res, next) => {
   try {
+    const { sortBy, sortOrder } = req.query || {};
+    const cleanSortBy = String(sortBy || '').trim().toLowerCase();
+    const cleanDir = String(sortOrder || '').trim().toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+
+    let orderByClause = 'ORDER BY b.created_at DESC, b.id DESC';
+    if (cleanSortBy === 'booking_date') {
+      orderByClause = `ORDER BY (b.booked_date IS NULL) ASC, b.booked_date ${cleanDir}, (b.booked_time_slot IS NULL) ASC, b.booked_time_slot ${cleanDir}, b.id ${cleanDir}`;
+    } else if (cleanSortBy === 'created_at') {
+      orderByClause = `ORDER BY (b.created_at IS NULL) ASC, b.created_at ${cleanDir}, b.id ${cleanDir}`;
+    }
+
     const [rows] = await pool.query(`
       SELECT 
         b.id,
@@ -49,9 +60,9 @@ const getBookingRequests = async (req, res, next) => {
       FROM booking_requests b
       JOIN work_orders w ON b.work_order_id = w.id
       LEFT JOIN residents r ON w.resident_id = r.id
-      LEFT JOIN staff_profiles sp ON (w.assigned_staff_id = sp.id OR b.assignment_preference_staff_id = sp.id)
+      LEFT JOIN staff_profiles sp ON sp.id = COALESCE(w.assigned_staff_id, b.assignment_preference_staff_id)
       LEFT JOIN users u ON sp.user_id = u.id
-      ORDER BY b.created_at DESC
+      ${orderByClause}
     `);
 
     const formatted = rows.map((row) => {

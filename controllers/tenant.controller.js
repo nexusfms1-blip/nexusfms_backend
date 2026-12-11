@@ -161,47 +161,55 @@ const createTenant = async (req, res, next) => {
       console.error('[Notification] Failed to notify on tenant creation:', notifErr);
     }
 
-    // 2. Send Registration Confirmation SMS & Email to the newly registered Resident
-    try {
-      const frontendBase = (process.env.FRONTEND_URL || process.env.VITE_PUBLIC_APP_URL || process.env.PUBLIC_APP_URL || 'https://nexus-fms.netlify.app').replace(/\/$/, '');
-      const residentSmsText = `Hello ${residentName}, welcome to Nexus FMS! You have been registered for property maintenance services at ${residentAddress}. For any maintenance requests, contact us or visit ${frontendBase}. Nexus Facility Management.`;
-      const emailSubject = 'Welcome to Nexus FMS - Resident Registration Confirmation';
-      const emailBody = `Dear ${residentName},\n\nYou have been successfully registered in the Nexus FMS Resident Directory for property:\n${residentAddress}\n\nPhone: ${residentPhone}\n${residentEmail ? `Email: ${residentEmail}\n` : ''}\nWhenever a maintenance request is scheduled for your property, you will receive real-time updates and scheduling links directly via SMS and Email.\n\nThank you,\nNexus FMS Operations Team`;
+    // 2. Resident Registration Welcome SMS is disabled by default per client feedback
+    // ("you have been registered for property maintenance services at: Address" confused tenants
+    // expecting booking/photo upload links). Opt in explicitly via ENABLE_TENANT_WELCOME_SMS=true.
+    if (String(process.env.ENABLE_TENANT_WELCOME_SMS || '').trim().toLowerCase() === 'true') {
+      try {
+        const frontendBase = (process.env.FRONTEND_URL || process.env.VITE_PUBLIC_APP_URL || process.env.PUBLIC_APP_URL || 'https://nexus-fms.netlify.app').replace(/\/$/, '');
+        const residentSmsText = `Hello ${residentName}, welcome to Nexus FMS! You have been registered for property maintenance services at ${residentAddress}. For any maintenance requests, contact us or visit ${frontendBase}. Nexus Facility Management.`;
+        const emailBody = `Dear ${residentName},\n\nYou have been successfully registered in the Nexus FMS Resident Directory for property:\n${residentAddress}\n\nPhone: ${residentPhone}\n${residentEmail ? `Email: ${residentEmail}\n` : ''}\nWhenever a maintenance request is scheduled for your property, you will receive real-time updates and scheduling links directly via SMS.\n\nThank you,\nNexus FMS Operations Team`;
 
-      // Dispatch SMS directly via sms provider (forwards to N8N_SMS_WEBHOOK_URL)
-      if (residentPhone) {
-        sendSms({ to: residentPhone, message: residentSmsText }).catch(err => {
-          console.warn('[TenantRegistration] SMS delivery warning:', err.message);
-        });
+        let welcomeSentDirectly = false;
+        if (residentPhone) {
+          const smsResult = await sendSms({ to: residentPhone, message: residentSmsText }).catch(err => {
+            console.warn('[TenantRegistration] SMS delivery warning:', err.message);
+            return null;
+          });
+          if (smsResult && smsResult.success && smsResult.provider === 'TWILIO') {
+            welcomeSentDirectly = true;
+          }
+        }
+
+        // Only forward to N8N if direct Twilio did not already deliver the SMS (prevents duplicate welcome SMS)
+        if (!welcomeSentDirectly) {
+          dispatchN8NWebhook('TENANT_REGISTRATION', {
+            event: 'TENANT_REGISTRATION',
+            type: 'TENANT_REGISTRATION',
+            residentId: result.insertId,
+            name: residentName,
+            residentName: residentName,
+            recipientName: residentName,
+            phone: residentPhone,
+            residentPhone: residentPhone,
+            contactPhone: residentPhone,
+            to: residentPhone,
+            email: null,
+            residentEmail: null,
+            contactEmail: null,
+            address: residentAddress,
+            propertyAddress: residentAddress,
+            subject: 'Welcome to Nexus FMS',
+            message: residentSmsText,
+            emailBody: emailBody,
+            actionUrl: frontendBase,
+          }).catch(err => {
+            console.warn('[TenantRegistration] N8N Webhook dispatch warning:', err.message);
+          });
+        }
+      } catch (msgErr) {
+        console.warn('[TenantRegistration] Notification dispatch error:', msgErr.message);
       }
-
-      // STRICT CLIENT POLICY: Tenants never receive emails, only SMS.
-      // Dispatch N8N Webhook for TENANT_REGISTRATION event with SMS recipient
-      dispatchN8NWebhook('TENANT_REGISTRATION', {
-        event: 'TENANT_REGISTRATION',
-        type: 'TENANT_REGISTRATION',
-        residentId: result.insertId,
-        name: residentName,
-        residentName: residentName,
-        recipientName: residentName,
-        phone: residentPhone,
-        residentPhone: residentPhone,
-        contactPhone: residentPhone,
-        to: residentPhone,
-        email: null,
-        residentEmail: null,
-        contactEmail: null,
-        address: residentAddress,
-        propertyAddress: residentAddress,
-        subject: 'Welcome to Nexus FMS',
-        message: residentSmsText,
-        emailBody: emailBody,
-        actionUrl: frontendBase,
-      }).catch(err => {
-        console.warn('[TenantRegistration] N8N Webhook dispatch warning:', err.message);
-      });
-    } catch (msgErr) {
-      console.warn('[TenantRegistration] Notification dispatch error:', msgErr.message);
     }
 
     res.status(201).json({

@@ -280,28 +280,40 @@ const submitPublicQuoteUpload = async (req, res, next) => {
       });
     }
 
+    // Upload all media files to Cloudinary in parallel BEFORE opening DB transaction
+    // to eliminate multi-photo upload timeouts and avoid holding DB locks during network I/O.
+    const uploadedFiles = await Promise.all(
+      files.map(async (file) => {
+        const mediaType = file.mimetype.startsWith('video') ? 'VIDEO' : 'PHOTO';
+        const uploadResult = await uploadMediaFile(file, 'quotes');
+        const fileUrl = uploadResult?.url || `/uploads/${file.filename}`;
+        return {
+          mediaType,
+          fileUrl,
+          originalname: file.originalname,
+          size: file.size,
+        };
+      })
+    );
+
     await connection.beginTransaction();
 
     const savedMediaList = [];
 
-    // Save uploaded media files into customer_media_uploads (with Cloudinary cloud storage)
-    for (const file of files) {
-      const mediaType = file.mimetype.startsWith('video') ? 'VIDEO' : 'PHOTO';
-      const uploadResult = await uploadMediaFile(file, 'quotes');
-      const fileUrl = uploadResult?.url || `/uploads/${file.filename}`;
-
+    // Save uploaded media records into customer_media_uploads atomically
+    for (const item of uploadedFiles) {
       const [mediaRes] = await connection.query(
         `INSERT INTO customer_media_uploads 
           (work_order_id, quote_request_id, media_type, file_path, file_name, file_size_bytes)
          VALUES (?, ?, ?, ?, ?, ?)`,
-        [workOrderId, requestId, mediaType, fileUrl, file.originalname, file.size]
+        [workOrderId, requestId, item.mediaType, item.fileUrl, item.originalname, item.size]
       );
 
       savedMediaList.push({
         id: mediaRes.insertId,
-        mediaType,
-        filePath: fileUrl,
-        fileName: file.originalname,
+        mediaType: item.mediaType,
+        filePath: item.fileUrl,
+        fileName: item.originalname,
       });
     }
 
@@ -762,6 +774,21 @@ const submitPublicBooking = async (req, res, next) => {
       "SELECT title, resident_name, contact_phone, contact_email, property_address, assigned_staff_id, manager_name, manager_email, original_sender_email, job_number, description, priority FROM work_orders WHERE id = ?",
       [workOrderId]
     );
+
+    // Log initial resident booking in appointment_history (non-blocking)
+    try {
+      await connection.query(
+        `INSERT INTO appointment_history (
+          work_order_id, action_type, new_date, new_time, performed_by_role, reason, notes
+        ) VALUES (?, 'BOOKING', ?, ?, 'TENANT', 'Appointment Booked by Resident', ?)`,
+        [
+          workOrderId,
+          dateVal,
+          canonicalSlot,
+          'Resident confirmed appointment slot via public booking link.',
+        ]
+      );
+    } catch (ahBookErr) {}
 
     // Commit DB changes before triggering external HTTP webhooks/notifications
     await connection.commit();

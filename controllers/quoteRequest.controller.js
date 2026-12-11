@@ -7,6 +7,16 @@ const { pool } = require('../config/db');
 const getQuoteRequests = async (req, res, next) => {
   try {
     const baseUrl = `${req.protocol}://${req.get('host')}`;
+    const { sortBy, sortOrder } = req.query || {};
+    const cleanSortBy = String(sortBy || '').trim().toLowerCase();
+    const cleanDir = String(sortOrder || '').trim().toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+
+    let orderByClause = 'ORDER BY q.created_at DESC, q.id DESC';
+    if (cleanSortBy === 'created_at') {
+      orderByClause = `ORDER BY (q.created_at IS NULL) ASC, q.created_at ${cleanDir}, q.id ${cleanDir}`;
+    } else if (cleanSortBy === 'submitted_at') {
+      orderByClause = `ORDER BY (q.submitted_at IS NULL) ASC, q.submitted_at ${cleanDir}, q.id ${cleanDir}`;
+    }
 
     // Get all quote requests with work order details
     const [rows] = await pool.query(`
@@ -28,7 +38,7 @@ const getQuoteRequests = async (req, res, next) => {
         w.resident_id as tenantId
       FROM quote_requests q
       JOIN work_orders w ON q.work_order_id = w.id
-      ORDER BY q.created_at DESC
+      ${orderByClause}
     `);
 
     // For each request, fetch its uploaded media files

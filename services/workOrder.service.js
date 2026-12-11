@@ -290,6 +290,36 @@ const createWorkOrderEntity = async (data, user = null, dbConnection = null) => 
 
   const workOrderId = result.insertId;
 
+  // Record initial assignment and/or initial schedule in audit tables (non-blocking)
+  if (rawStaffId) {
+    await db.query(
+      `INSERT INTO job_assignment_logs
+        (work_order_id, staff_id, assigned_by, assignment_type, trade_category, match_score, selection_reason)
+       VALUES (?, ?, ?, 'MANUAL_ADMIN', NULL, 0, ?)`,
+      [
+        workOrderId,
+        rawStaffId,
+        user?.full_name || (extRefId || origSenderEmail ? 'Inbound Email / Webhook' : 'Office Admin'),
+        `Initial technician assignment at work order creation`,
+      ]
+    ).catch(() => {});
+  }
+  if (schedDate) {
+    await db.query(
+      `INSERT INTO appointment_history (
+        work_order_id, action_type, new_date, new_time, performed_by, performed_by_role, reason, notes
+      ) VALUES (?, 'DISPATCH', ?, ?, ?, ?, 'Initial Schedule Set at Creation', ?)`,
+      [
+        workOrderId,
+        schedDate,
+        schedSlot || null,
+        creatorUserId || null,
+        user?.role || (extRefId || origSenderEmail ? 'EXTERNAL' : 'OFFICE_ADMIN'),
+        `Initial appointment scheduled by ${user?.full_name || (extRefId || origSenderEmail ? 'Inbound Email / Webhook' : 'Office Admin')}.`,
+      ]
+    ).catch(() => {});
+  }
+
   // Retrieve new job row
   const [newJobRows] = await db.query(
     `SELECT 

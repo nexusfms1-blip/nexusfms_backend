@@ -172,10 +172,96 @@ const collectSmsRecipients = (row = {}) => {
   return valid;
 };
 
+/**
+ * Parses work_orders.staff_notes into an immutable, append-only history array:
+ *   [{ id, text, authorId, authorName, authorRole, createdAt, legacy }]
+ * Backward-compatible with legacy plain-text staff_notes stored before JSON history.
+ */
+const parseStaffNotesHistory = (raw) => {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw
+      .filter((item) => item && typeof item === 'object' && String(item.text || '').trim())
+      .map((item, idx) => ({
+        id: item.id ? String(item.id) : `note-${idx + 1}`,
+        text: String(item.text).trim(),
+        authorId: item.authorId ?? null,
+        authorName: String(item.authorName || 'Staff').trim(),
+        authorRole: item.authorRole || null,
+        createdAt: item.createdAt || null,
+        legacy: Boolean(item.legacy),
+      }));
+  }
+  const str = String(raw).trim();
+  if (!str) return [];
+  if (str.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(str);
+      if (Array.isArray(parsed)) {
+        return parseStaffNotesHistory(parsed);
+      }
+    } catch {
+      // Fall through to legacy plain-text preservation
+    }
+  }
+  return [
+    {
+      id: 'legacy-note',
+      text: str,
+      authorId: null,
+      authorName: 'Previous Note',
+      authorRole: null,
+      createdAt: null,
+      legacy: true,
+    },
+  ];
+};
+
+/**
+ * Appends a new staff note entry with author identity and ISO timestamp
+ * without overwriting or deleting any previous notes.
+ */
+const appendStaffNoteEntry = (existingRaw, newText, author = {}) => {
+  const cleanText = String(newText || '').trim();
+  const history = parseStaffNotesHistory(existingRaw);
+  if (!cleanText) {
+    return {
+      history,
+      serialized: history.length > 0 ? JSON.stringify(history) : '',
+    };
+  }
+  const entry = {
+    id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    text: cleanText,
+    authorId: author.id ?? null,
+    authorName: String(author.full_name || author.name || author.email || 'Staff').trim(),
+    authorRole: author.role || null,
+    createdAt: new Date().toISOString(),
+    legacy: false,
+  };
+  const updated = [...history, entry];
+  return {
+    entry,
+    history: updated,
+    serialized: JSON.stringify(updated),
+  };
+};
+
+/**
+ * Formats staff notes history into a readable plain-text string for legacy consumers.
+ */
+const staffNotesHistoryToPlainText = (history) => {
+  if (!Array.isArray(history) || history.length === 0) return '';
+  return history.map((n) => n.text).filter(Boolean).join('\n');
+};
+
 module.exports = {
   parseJsonArray,
   normalizeJobTasks,
   tasksToDescription,
   normalizeContactPhones,
   collectSmsRecipients,
+  parseStaffNotesHistory,
+  appendStaffNoteEntry,
+  staffNotesHistoryToPlainText,
 };

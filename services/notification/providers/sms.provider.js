@@ -7,6 +7,7 @@
  */
 
 const { normalizePhoneNumber } = require('../../../utils/phoneNormalizer');
+const { shouldUseMockSms } = require('../../../config/runtimeSafety');
 
 const sendSms = async ({ to, message }) => {
   if (!to || !/\d{5,}/.test(String(to))) {
@@ -14,6 +15,22 @@ const sendSms = async ({ to, message }) => {
     return { success: false, skipped: true, reason: 'Invalid phone number format' };
   }
   const normalizedTo = normalizePhoneNumber(to);
+
+  // ── Safety Guard: Isolated Local Development Mock SMS Mode ─────────────────
+  // Never activates in production (NODE_ENV=production / Railway). Prevents local dev
+  // from firing real Twilio SMS containing localhost links or test messages.
+  const mockCheck = shouldUseMockSms(process.env);
+  if (mockCheck.mock) {
+    console.log(`[SMS_MOCK_MODE] 🛡️ Blocked live SMS dispatch (${mockCheck.reason})`);
+    console.log(`[SMS_MOCK_MODE] 📱 Simulated SMS to ${normalizedTo}`);
+    return {
+      success: true,
+      mocked: true,
+      provider: 'DEVELOPMENT_SMS_SIMULATOR',
+      messageId: `mock-sms-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    };
+  }
+
   const twilioSid = process.env.TWILIO_ACCOUNT_SID;
   const twilioAuthToken = process.env.TWILIO_AUTH_TOKEN;
   const twilioFromPhone = process.env.TWILIO_PHONE_NUMBER;

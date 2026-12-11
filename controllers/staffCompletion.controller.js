@@ -9,6 +9,8 @@ const {
   tasksToDescription,
   normalizeContactPhones,
   parseJsonArray,
+  parseStaffNotesHistory,
+  staffNotesHistoryToPlainText,
 } = require('../utils/workOrderExtras');
 
 
@@ -180,10 +182,15 @@ const formatJobRow = (r, mediaList = [], staffMap = {}, currentStaffId = null, c
     photos: staffPhotos.filter(p => Number(p.completionId) === Number(c.id)),
   }));
 
+  const maskedStage =
+    extras.viewerRole === 'MAINTENANCE_STAFF' && ['Invoiced', 'Invoice'].includes(r.pipeline_stage)
+      ? 'Completed Jobs'
+      : r.pipeline_stage;
+
   return {
     id: r.id,
     jobNumber: r.job_number,
-    section: r.pipeline_stage,
+    section: maskedStage,
     title: r.title,
     tenantId: r.resident_id || null,
     tenantName: r.live_resident_name || r.resident_name,
@@ -230,6 +237,11 @@ const formatJobRow = (r, mediaList = [], staffMap = {}, currentStaffId = null, c
     appointmentHistory: Array.isArray(extras.appointmentHistory) ? extras.appointmentHistory : undefined,
     secureToken: r.secure_token,
     createdAt: r.created_at ? String(r.created_at).substring(0, 10) : null,
+    // Parts Ordering & Staff Notes (visible to assigned technicians on My Tasks)
+    partOrderStatus: r.part_order_status || null,
+    partOrderItem: r.part_order_item || '',
+    staffNotesHistory: parseStaffNotesHistory(r.staff_notes),
+    staffNotes: staffNotesHistoryToPlainText(parseStaffNotesHistory(r.staff_notes)),
     residentPhotos: mediaList.map(m => ({
       id: m.id,
       fileName: m.file_name,
@@ -316,6 +328,7 @@ const getMyAssignedJobs = async (req, res, next) => {
         {
           completionPhotos: completionMediaByJob[r.id] || [],
           cancellationPhotos: cancellationMediaByJob[r.id] || [],
+          viewerRole: req.user?.role || null,
         }
       )
     );
@@ -434,6 +447,7 @@ const getMyAssignedJobById = async (req, res, next) => {
           completionPhotos: completionMediaByJob[job.id] || [],
           cancellationPhotos: cancelMedia,
           appointmentHistory: formattedHistory,
+          viewerRole: req.user?.role || null,
         }
       ),
     });
@@ -666,18 +680,34 @@ const markJobComplete = async (req, res, next) => {
       });
     }
 
-    // Verify Work Report has been submitted prior to completion
-    const [reportRows] = await pool.query(
-      'SELECT id, work_report_summary FROM staff_job_completions WHERE work_order_id = ? AND work_report_summary IS NOT NULL',
-      [id]
-    );
+    // Verify Work Report has been submitted prior to completion (scoped to current technician when MAINTENANCE_STAFF)
+    const isTechUser = req.user.role === 'MAINTENANCE_STAFF';
+    const [reportRows] = isTechUser && staffProfileId
+      ? await pool.query(
+          `SELECT id, staff_id, work_report_summary, completion_status
+           FROM staff_job_completions
+           WHERE work_order_id = ? AND staff_id = ? AND work_report_summary IS NOT NULL
+           ORDER BY (completion_status != 'COMPLETED') DESC, id DESC
+           LIMIT 1`,
+          [id, staffProfileId]
+        )
+      : await pool.query(
+          `SELECT id, staff_id, work_report_summary, completion_status
+           FROM staff_job_completions
+           WHERE work_order_id = ? AND work_report_summary IS NOT NULL
+           ORDER BY (completion_status != 'COMPLETED') DESC, id DESC
+           LIMIT 1`,
+          [id]
+        );
 
     if (reportRows.length === 0 || !reportRows[0].work_report_summary) {
       return res.status(400).json({
         success: false,
-        message: 'Validation Error: Please submit a work report summary before completing the job.',
+        message: 'Validation Error: Please submit your work report summary before completing the job.',
       });
     }
+
+    const targetCompletionId = reportRows[0].id;
 
     // Verify at least one Completion Proof Photo has been uploaded prior to completion.
     // Checks both staff_completion_media (normal "After Photo" section) AND customer_media_uploads
@@ -696,10 +726,10 @@ const markJobComplete = async (req, res, next) => {
       });
     }
 
-    // Update latest completion row for this work order
+    // Update ONLY the intended visit completion row by ID (never overwrite another technician's report)
     await pool.query(
-      "UPDATE staff_job_completions SET completion_status = 'COMPLETED', completed_at = NOW() WHERE work_order_id = ? ORDER BY id DESC LIMIT 1",
-      [id]
+      "UPDATE staff_job_completions SET completion_status = 'COMPLETED', completed_at = NOW() WHERE id = ?",
+      [targetCompletionId]
     );
 
     // Update work_orders pipeline stage to 'Completed Jobs'
@@ -1063,7 +1093,10 @@ const getJobCompletionEvidence = async (req, res, next) => {
         workOrderId: job.id,
         jobNumber: job.job_number,
         title: job.title,
-        pipelineStage: job.pipeline_stage,
+        pipelineStage:
+          req.user?.role === 'MAINTENANCE_STAFF' && ['Invoiced', 'Invoice'].includes(job.pipeline_stage)
+            ? 'Completed Jobs'
+            : job.pipeline_stage,
         report: formattedReports[0] || null,
         reports: formattedReports,
         photos: formattedPhotos,
@@ -1613,20 +1646,67 @@ async function updateCompletedJobEvidence(req, res, next) {
     const job = jobRows[0];
     if (job.pipeline_stage !== 'Completed Jobs') throw { status: 400, message: 'Job is not in Completed state.' };
 
+    const isOfficeRole = ['OFFICE_ADMIN', 'OFFICE_TEAM', 'SUPER_ADMIN'].includes(req.user.role);
     const isOwner = isStaffAssignedToJob(staffProfileId, job.assigned_staff_id, job.assigned_staff_ids);
-    if (!isOwner) throw { status: 403, message: 'Forbidden. You can only edit your own completed job.' };
+    if (!isOfficeRole && !isOwner) throw { status: 403, message: 'Forbidden. You can only edit your own completed job.' };
 
-    // Update latest completion report without overwriting prior visits
-    const [completionRow] = await connection.query(
-      'SELECT id FROM staff_job_completions WHERE work_order_id = ? ORDER BY completed_at DESC, id DESC LIMIT 1',
-      [id]
-    );
-    const completionId = completionRow.length > 0 ? completionRow[0].id : null;
-    if (completionId && completion_report && completion_report.trim()) {
-      await connection.query(
-        'UPDATE staff_job_completions SET work_report_summary = ? WHERE id = ?',
-        [completion_report.trim(), completionId]
+    // Resolve target completion record safely:
+    // - If completionId is explicitly provided, verify it belongs to this work_order (and to this staff if MAINTENANCE_STAFF).
+    // - Otherwise, for MAINTENANCE_STAFF, scope strictly to THEIR OWN latest completion row so they can never overwrite another technician's report.
+    const requestedCompletionId = req.body.completionId || req.body.completion_id || null;
+    let completionRows = [];
+    if (requestedCompletionId) {
+      [completionRows] = await connection.query(
+        'SELECT id, staff_id, work_report_summary FROM staff_job_completions WHERE id = ? AND work_order_id = ? LIMIT 1',
+        [requestedCompletionId, id]
       );
+      if (completionRows.length === 0) {
+        throw { status: 404, message: `Completion report #${requestedCompletionId} not found for this work order.` };
+      }
+      if (!isOfficeRole && staffProfileId && Number(completionRows[0].staff_id) !== Number(staffProfileId)) {
+        throw { status: 403, message: 'Forbidden. You cannot overwrite another technician’s completion report.' };
+      }
+    } else if (!isOfficeRole && staffProfileId) {
+      [completionRows] = await connection.query(
+        'SELECT id, staff_id, work_report_summary FROM staff_job_completions WHERE work_order_id = ? AND staff_id = ? ORDER BY completed_at DESC, id DESC LIMIT 1',
+        [id, staffProfileId]
+      );
+      if (completionRows.length === 0) {
+        throw { status: 403, message: 'No completion report owned by your account was found for this job. Another technician’s report cannot be overwritten.' };
+      }
+    } else {
+      [completionRows] = await connection.query(
+        'SELECT id, staff_id, work_report_summary FROM staff_job_completions WHERE work_order_id = ? ORDER BY completed_at DESC, id DESC LIMIT 1',
+        [id]
+      );
+    }
+
+    const completionId = completionRows.length > 0 ? completionRows[0].id : null;
+    const previousSummary = completionRows.length > 0 ? (completionRows[0].work_report_summary || '') : '';
+    if (completionId && completion_report && completion_report.trim()) {
+      const nextSummary = completion_report.trim();
+      await connection.query(
+        'UPDATE staff_job_completions SET work_report_summary = ?, updated_at = NOW() WHERE id = ?',
+        [nextSummary, completionId]
+      );
+      // Record non-destructive revision note in appointment_history when summary changes
+      if (nextSummary !== previousSummary.trim()) {
+        await connection.query(
+          `INSERT INTO appointment_history (
+            work_order_id, action_type, reason, performed_by, performed_by_role, notes
+          ) VALUES (?, 'COMPLETION_EDIT', 'Completion Report Updated', ?, ?, ?)`,
+          [
+            id,
+            req.user?.id || null,
+            req.user?.role || 'MAINTENANCE_STAFF',
+            JSON.stringify({
+              completionId,
+              previousSummary: previousSummary.slice(0, 500),
+              updatedSummary: nextSummary.slice(0, 500),
+            }),
+          ]
+        ).catch(() => {});
+      }
     }
     if (completionId && req.files) {
       for (const cat of ['beforePhotos', 'afterPhotos', 'receipts']) {

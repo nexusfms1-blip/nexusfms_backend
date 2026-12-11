@@ -259,6 +259,47 @@ const runAutoMigrations = async () => {
       // MySQL < 8.0 doesn't support ADD COLUMN IF NOT EXISTS — ignore safely
     }
 
+    // 11. Ensure work_orders has staff_notes, part_order_status, part_order_item, and invoice reminder columns
+    const workOrderExtraCols = [
+      "ALTER TABLE work_orders ADD COLUMN staff_notes TEXT DEFAULT NULL",
+      "ALTER TABLE work_orders ADD COLUMN part_order_status VARCHAR(50) DEFAULT NULL",
+      "ALTER TABLE work_orders ADD COLUMN part_order_item VARCHAR(255) DEFAULT NULL",
+      "ALTER TABLE work_orders ADD COLUMN invoice_reminder_count INT NOT NULL DEFAULT 0",
+      "ALTER TABLE work_orders ADD COLUMN last_invoice_reminder_at TIMESTAMP NULL DEFAULT NULL",
+    ];
+    for (const ddl of workOrderExtraCols) {
+      try {
+        await pool.query(ddl);
+      } catch (err) {
+        // Ignored if column already exists (ER_DUP_FIELDNAME)
+      }
+    }
+    console.log('  ✓ [Auto-Migration] work_orders staff_notes & part_order columns verified');
+
+    // 12. Ensure parts_orders table exists for Parts Ordering Module
+    try {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS parts_orders (
+          id BIGINT AUTO_INCREMENT PRIMARY KEY,
+          work_order_id BIGINT NOT NULL,
+          item_name VARCHAR(255) NOT NULL,
+          date_ordered DATE NOT NULL,
+          expected_delivery_date DATE NOT NULL,
+          price DECIMAL(10, 2) NOT NULL DEFAULT 0.00,
+          status VARCHAR(50) NOT NULL DEFAULT 'Item Ordered',
+          created_by BIGINT DEFAULT NULL,
+          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          INDEX idx_po_work_order (work_order_id),
+          INDEX idx_po_status (status),
+          CONSTRAINT fk_po_work_order FOREIGN KEY (work_order_id) REFERENCES work_orders (id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+      `);
+      console.log('  ✓ [Auto-Migration] parts_orders table ensured');
+    } catch (poErr) {
+      console.warn('  ⚠️ [Auto-Migration] Could not verify parts_orders table:', poErr.message);
+    }
+
     console.log('✅ [Auto-Migration] Auto-migrations completed successfully.');
   } catch (error) {
     console.error('❌ [Auto-Migration Error]:', error.message);

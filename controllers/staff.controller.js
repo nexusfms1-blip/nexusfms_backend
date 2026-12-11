@@ -60,6 +60,7 @@ const getStaff = async (req, res, next) => {
       LEFT JOIN staff_profiles sp ON u.id = sp.user_id
       LEFT JOIN work_orders w ON (w.assigned_staff_id = sp.id OR (w.assigned_staff_ids IS NOT NULL AND JSON_CONTAINS(w.assigned_staff_ids, CAST(sp.id AS CHAR), '$')))
       WHERE u.role = 'MAINTENANCE_STAFF'
+        AND (u.is_active = 1 OR u.is_active IS NULL)
     `;
 
     const queryParams = [];
@@ -681,18 +682,56 @@ const deleteStaff = async (req, res, next) => {
 
     await connection.beginTransaction();
 
-    // Disable foreign key checks for clean cascade
-    await connection.query('SET FOREIGN_KEY_CHECKS = 0');
+    // SAFE ARCHIVAL / SOFT-DEACTIVATION (Data Integrity Protection):
+    // Never hard-delete staff_job_completions, staff_completion_media, job_material_costs,
+    // staff_profiles, or users when historical work exists — doing so destroys historical
+    // visit reports, proof photos, and financial records (and triggers ON DELETE CASCADE).
+    const [
+      [[compCountRow]],
+      [[mediaCountRow]],
+      [[matCountRow]],
+      [[woCountRow]],
+      [[jalCountRow]],
+    ] = await Promise.all([
+      connection.query('SELECT COUNT(*) AS cnt FROM staff_job_completions WHERE staff_id = ?', [profileId]),
+      connection.query(
+        `SELECT COUNT(*) AS cnt FROM staff_completion_media m
+         JOIN staff_job_completions c ON m.completion_id = c.id
+         WHERE c.staff_id = ?`,
+        [profileId]
+      ),
+      connection.query('SELECT COUNT(*) AS cnt FROM job_material_costs WHERE technician_id = ?', [profileId]).catch(() => [[{ cnt: 0 }]]),
+      connection.query(
+        'SELECT COUNT(*) AS cnt FROM work_orders WHERE assigned_staff_id = ? OR created_by = ?',
+        [profileId, userId]
+      ),
+      connection.query('SELECT COUNT(*) AS cnt FROM job_assignment_logs WHERE staff_id = ?', [profileId]).catch(() => [[{ cnt: 0 }]]),
+    ]);
 
-    // 1. Unassign staff from work orders
-    await connection.query('UPDATE work_orders SET assigned_staff_id = NULL WHERE assigned_staff_id = ?', [profileId]);
-    await connection.query('UPDATE work_orders SET created_by = NULL WHERE created_by = ?', [userId]);
+    const hasHistoricalRecords =
+      Number(compCountRow?.cnt || 0) > 0 ||
+      Number(mediaCountRow?.cnt || 0) > 0 ||
+      Number(matCountRow?.cnt || 0) > 0 ||
+      Number(woCountRow?.cnt || 0) > 0 ||
+      Number(jalCountRow?.cnt || 0) > 0;
 
-    // Clean JSON assigned_staff_ids in work_orders if present
+    // 1. Always unassign from open/future non-completed work orders & pending booking preferences
+    await connection.query(
+      `UPDATE work_orders
+       SET assigned_staff_id = NULL
+       WHERE assigned_staff_id = ?
+         AND (pipeline_stage IS NULL OR pipeline_stage NOT IN ('Completed Jobs', 'Invoiced', 'Invoice'))`,
+      [profileId]
+    );
+
     try {
       const targetProfileId = normalizeStaffId(profileId);
-      const [allJobs] = await connection.query('SELECT id, assigned_staff_ids FROM work_orders WHERE assigned_staff_ids IS NOT NULL');
-      for (const j of allJobs) {
+      const [openJobs] = await connection.query(
+        `SELECT id, assigned_staff_ids FROM work_orders
+         WHERE assigned_staff_ids IS NOT NULL
+           AND (pipeline_stage IS NULL OR pipeline_stage NOT IN ('Completed Jobs', 'Invoiced', 'Invoice'))`
+      );
+      for (const j of openJobs) {
         let ids = [];
         try {
           ids = typeof j.assigned_staff_ids === 'string' ? JSON.parse(j.assigned_staff_ids) : j.assigned_staff_ids;
@@ -709,49 +748,43 @@ const deleteStaff = async (req, res, next) => {
       console.warn('[deleteStaff] assigned_staff_ids cleanup skipped:', jsonErr.message);
     }
 
-    // 2. Unassign from booking requests
-    await connection.query('UPDATE booking_requests SET assignment_preference_staff_id = NULL WHERE assignment_preference_staff_id = ?', [profileId]);
+    await connection.query(
+      'UPDATE booking_requests SET assignment_preference_staff_id = NULL WHERE assignment_preference_staff_id = ?',
+      [profileId]
+    );
 
-    // 3. Remove associated job material costs
-    try {
-      await connection.query('DELETE FROM job_material_costs WHERE technician_id = ?', [profileId]);
-    } catch (jmcErr) {
-      console.warn('[deleteStaff] job_material_costs cleanup:', jmcErr.message);
+    if (hasHistoricalRecords) {
+      // Soft-deactivate account so login is blocked (authenticateToken checks is_active) and
+      // staff is hidden from active dispatch, while preserving 100% of historical reports,
+      // photos, material costs, job assignments, and technician identity.
+      await connection.query('UPDATE users SET is_active = 0 WHERE id = ?', [userId]);
+      await connection.commit();
+      connection.release();
+
+      return res.status(200).json({
+        success: true,
+        archived: true,
+        message: `Staff member ID ${id} has been deactivated and archived. All historical reports, photos, and job records have been preserved.`,
+      });
     }
 
-    // 4. Remove technician completion media & reports
-    try {
-      const [completions] = await connection.query('SELECT id FROM staff_job_completions WHERE staff_id = ?', [profileId]);
-      if (completions.length > 0) {
-        const cIds = completions.map(c => c.id);
-        await connection.query('DELETE FROM staff_completion_media WHERE completion_id IN (?)', [cIds]);
-        await connection.query('DELETE FROM staff_job_completions WHERE staff_id = ?', [profileId]);
-      }
-    } catch (compErr) {
-      console.warn('[deleteStaff] completions cleanup:', compErr.message);
-    }
-
-    // 5. Remove notifications for this user
+    // Only hard-delete if the staff member has ZERO historical work, reports, photos, or logs
     try {
       await connection.query('DELETE FROM notifications WHERE user_id = ?', [userId]);
     } catch (notifErr) {}
-
-    // 6. Delete staff profile and user account
     await connection.query('DELETE FROM staff_profiles WHERE id = ?', [profileId]);
     await connection.query('DELETE FROM users WHERE id = ?', [userId]);
-
-    await connection.query('SET FOREIGN_KEY_CHECKS = 1');
 
     await connection.commit();
     connection.release();
 
     res.status(200).json({
       success: true,
+      archived: false,
       message: `Staff member ID ${id} and login account deleted successfully.`,
     });
   } catch (err) {
     try {
-      await connection.query('SET FOREIGN_KEY_CHECKS = 1');
       await connection.rollback();
     } catch (rbErr) {}
     connection.release();

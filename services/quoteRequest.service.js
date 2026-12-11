@@ -73,8 +73,23 @@ const triggerAutoPhotoRequest = async (workOrderId) => {
     const isManager = residentName && job.manager_name && residentName.toLowerCase().trim() === job.manager_name.toLowerCase().trim();
 
     if (recipientPhones.length === 0 || isManager) {
-      console.warn(`[triggerAutoPhotoRequest] ⚠️ SMS photo request suppressed for Work Order #${workOrderId}: residentPhone='${residentPhone}' (landline=${isLandline}), residentName='${residentName}' (isManager=${isManager}). Tenant mobile required.`);
-      return;
+      const skipReason = isLandline
+        ? 'UK landline detected (SMS requires mobile number)'
+        : isManager
+          ? 'Resident matches Property Manager'
+          : 'No valid mobile phone number available for SMS';
+      console.warn(`[triggerAutoPhotoRequest] ⚠️ SMS photo request suppressed for Work Order #${workOrderId}: residentPhone='${residentPhone}' (${skipReason}).`);
+      return {
+        success: true,
+        token: finalToken,
+        uploadLink,
+        residentPhone,
+        recipientPhones: [],
+        residentEmail,
+        smsSkipped: true,
+        reason: skipReason,
+        warning: `Photo upload link generated, but SMS was NOT sent: ${skipReason}.`
+      };
     }
 
     const dispatcher = require('./notification.service');
