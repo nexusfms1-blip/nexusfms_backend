@@ -1,6 +1,23 @@
 const express = require('express');
 const router = express.Router();
 const webhookController = require('../controllers/webhook.controller');
+const { shouldAllowInboundEmailAutomation } = require('../config/runtimeSafety');
+
+// Reversible feature-flag guard for inbound email-to-software automations
+const requireInboundEmailEnabled = (req, res, next) => {
+  const inboundCheck = shouldAllowInboundEmailAutomation(process.env);
+  if (!inboundCheck.allowed) {
+    console.log(`[Webhook Inbound Guard] 🛡️ Paused inbound email webhook ${req.method} ${req.originalUrl} (${inboundCheck.reason})`);
+    return res.status(200).json({
+      success: false,
+      disabled: true,
+      skipped: true,
+      reason: inboundCheck.reason,
+      message: 'Inbound email automation is currently paused (ENABLE_INBOUND_EMAIL_AUTOMATION=false).',
+    });
+  }
+  next();
+};
 
 // Simple middleware to enforce API key security for webhooks
 const requireWebhookApiKey = (req, res, next) => {
@@ -23,9 +40,9 @@ const requireWebhookApiKey = (req, res, next) => {
 };
 
 // Route for external email-to-quote automation
-router.post('/quotes', requireWebhookApiKey, webhookController.handleIncomingEmailQuote);
+router.post('/quotes', requireInboundEmailEnabled, requireWebhookApiKey, webhookController.handleIncomingEmailQuote);
 
 // Route for property manager quote approval/rejection reply email automation
-router.post('/manager-reply', requireWebhookApiKey, webhookController.handleManagerApprovalReply);
+router.post('/manager-reply', requireInboundEmailEnabled, requireWebhookApiKey, webhookController.handleManagerApprovalReply);
 
 module.exports = router;

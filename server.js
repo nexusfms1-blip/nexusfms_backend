@@ -153,16 +153,21 @@ app.listen(PORT, async () => {
   await runAutoMigrations();
   
   // Initialize Background Schedulers (guarded by config/runtimeSafety.js)
-  const { shouldStartSchedulers } = require('./config/runtimeSafety');
+  const { shouldStartSchedulers, shouldAllowOutboundEmailAutomation } = require('./config/runtimeSafety');
   const schedulerCheck = shouldStartSchedulers(process.env);
   if (schedulerCheck.allowed) {
-    console.log(`⏰ [Schedulers] Initializing all 5 background schedulers (${schedulerCheck.reason})`);
+    console.log(`⏰ [Schedulers] Initializing background schedulers (${schedulerCheck.reason})`);
     const { initScheduler } = require('./scheduler/photoReminderJob');
     const { initBookingScheduler } = require('./scheduler/bookingReminderJob');
     const { initTenantNoReplyScheduler } = require('./scheduler/tenantNoReplyEscalationJob');
     initScheduler();
     initBookingScheduler();
-    initTenantNoReplyScheduler();
+    const outboundEmailCheck = shouldAllowOutboundEmailAutomation(process.env);
+    if (outboundEmailCheck.allowed) {
+      initTenantNoReplyScheduler();
+    } else {
+      console.log(`🛡️ [Schedulers] Email-only TenantNoReplyEscalation scheduler skipped (${outboundEmailCheck.reason}); all SMS schedulers remain active.`);
+    }
     const { initContractorPhotoReminderScheduler } = require('./scheduler/contractorPhotoReminderJob');
     initContractorPhotoReminderScheduler();
     const { initInvoiceReminderScheduler } = require('./scheduler/invoiceReminderJob');

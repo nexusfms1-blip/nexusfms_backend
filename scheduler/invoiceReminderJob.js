@@ -109,22 +109,24 @@ const runInvoiceReminderJob = async () => {
         const messageBody = `Hi ${recipientName}, we hope you are completely satisfied with the maintenance work completed for ${jobRef} (${job.title || 'Maintenance'}) by ${cfg.companyName}. Please let us know if you need any further assistance.${reviewSuffix}`;
 
         if (recipientPhone) {
-          await NotificationService.dispatchNotification({
+          await NotificationService.dispatch({
             recipientUserId: null,
             recipientRole: 'TENANT',
-            recipientPhone,
-            recipientEmail: null,
-            workOrderId: job.id,
             type: 'INVOICE_REMINDER',
             title: `Invoice Follow-up #${nextCount}: ${jobRef}`,
-            message: messageBody,
-            channels: ['SMS'],
-            metadata: {
+            messageTemplate: messageBody,
+            structuredData: {
               jobNumber: jobRef,
               reminderNumber: nextCount,
               maxReminders: MAX_INVOICE_REMINDERS,
               googleReviewLink: cfg.googleReviewLink || null,
             },
+            relatedEntityType: 'work_orders',
+            relatedEntityId: job.id,
+            channels: ['SMS'],
+            contactPhone: recipientPhone,
+            contactEmail: null,
+            skipWebhook: true,
           });
         }
 

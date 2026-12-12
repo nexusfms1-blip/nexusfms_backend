@@ -200,6 +200,55 @@ const shouldAllowExternalWebhooks = (env = process.env) => {
   return { allowed: true, reason: 'Explicit local dev opt-in via ENABLE_N8N_WEBHOOKS=true' };
 };
 
+/**
+ * Determine whether inbound email-to-software webhook automations
+ * (POST /api/v1/webhooks/quotes and POST /api/v1/webhooks/manager-reply) are enabled.
+ *
+ * Rules:
+ * 1. Explicit ENABLE_INBOUND_EMAIL_AUTOMATION=false (or 0) -> DISABLED (reversible).
+ * 2. Unset or ENABLE_INBOUND_EMAIL_AUTOMATION=true (or 1) -> ENABLED (backward-compatible default).
+ */
+const shouldAllowInboundEmailAutomation = (env = process.env) => {
+  const explicit = String(env.ENABLE_INBOUND_EMAIL_AUTOMATION ?? '').trim().toLowerCase();
+  if (explicit === 'false' || explicit === '0') {
+    return {
+      allowed: false,
+      reason: 'Disabled explicitly via ENABLE_INBOUND_EMAIL_AUTOMATION=false',
+    };
+  }
+  return {
+    allowed: true,
+    reason: explicit === 'true' || explicit === '1'
+      ? 'Explicitly enabled via ENABLE_INBOUND_EMAIL_AUTOMATION=true'
+      : 'Default backward-compatible behavior (ENABLE_INBOUND_EMAIL_AUTOMATION unset)',
+  };
+};
+
+/**
+ * Determine whether outbound email automations (email.provider, EMAIL notification channel,
+ * email-only N8N events, email-only escalation scheduler) are enabled.
+ * Never affects Twilio SMS, N8N_SMS_WEBHOOK_URL, IN_APP, or mobile push notifications.
+ *
+ * Rules:
+ * 1. Explicit ENABLE_OUTBOUND_EMAIL_AUTOMATION=false (or 0) -> DISABLED (reversible).
+ * 2. Unset or ENABLE_OUTBOUND_EMAIL_AUTOMATION=true (or 1) -> ENABLED (backward-compatible default).
+ */
+const shouldAllowOutboundEmailAutomation = (env = process.env) => {
+  const explicit = String(env.ENABLE_OUTBOUND_EMAIL_AUTOMATION ?? '').trim().toLowerCase();
+  if (explicit === 'false' || explicit === '0') {
+    return {
+      allowed: false,
+      reason: 'Disabled explicitly via ENABLE_OUTBOUND_EMAIL_AUTOMATION=false',
+    };
+  }
+  return {
+    allowed: true,
+    reason: explicit === 'true' || explicit === '1'
+      ? 'Explicitly enabled via ENABLE_OUTBOUND_EMAIL_AUTOMATION=true'
+      : 'Default backward-compatible behavior (ENABLE_OUTBOUND_EMAIL_AUTOMATION unset)',
+  };
+};
+
 module.exports = {
   extractHostname,
   isLocalFrontendUrl,
@@ -208,4 +257,6 @@ module.exports = {
   shouldStartSchedulers,
   shouldUseMockSms,
   shouldAllowExternalWebhooks,
+  shouldAllowInboundEmailAutomation,
+  shouldAllowOutboundEmailAutomation,
 };

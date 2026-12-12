@@ -4,7 +4,44 @@
  */
 
 const { normalizePhoneNumber } = require('../utils/phoneNormalizer');
-const { shouldAllowExternalWebhooks } = require('../config/runtimeSafety');
+const {
+  shouldAllowExternalWebhooks,
+  shouldAllowOutboundEmailAutomation,
+} = require('../config/runtimeSafety');
+
+// N8N events that are strictly email-only notifications (suppressed when ENABLE_OUTBOUND_EMAIL_AUTOMATION=false)
+const EMAIL_ONLY_N8N_EVENTS = new Set([
+  'ADMIN_OFFICE_ALERT',
+  'QUOTE_SENT_TO_MANAGER',
+  'WORK_ORDER_ACKNOWLEDGED_MANAGER',
+  'SENDER_BOOKING_CONFIRMATION',
+  'MANAGER_BOOKING_CONFIRMATION',
+  'TENANT_NO_REPLY_ESCALATION',
+  'STAFF_REGISTRATION',
+  'TECHNICIAN_REGISTRATION',
+]);
+
+const EMAIL_PAYLOAD_FIELDS = [
+  'email',
+  'contactEmail',
+  'managerEmail',
+  'residentEmail',
+  'technicianEmail',
+  'originalSenderEmail',
+  'recipientEmail',
+];
+
+const stripEmailInstructions = (obj) => {
+  if (!obj || typeof obj !== 'object') return;
+  for (const field of EMAIL_PAYLOAD_FIELDS) {
+    if (field in obj) obj[field] = null;
+  }
+  if (typeof obj.to === 'string' && obj.to.includes('@')) {
+    obj.to = null;
+  }
+  obj.skipEmail = true;
+  obj.sendEmail = false;
+};
 
 const getFrontendBaseUrl = () => {
   const url = process.env.FRONTEND_URL || process.env.VITE_PUBLIC_APP_URL || process.env.PUBLIC_APP_URL || 'https://nexus-fms.netlify.app';
@@ -14,6 +51,22 @@ const getFrontendBaseUrl = () => {
 const recentTaskAssignedEvents = new Map();
 
 const dispatchN8NWebhook = async (eventType, payload) => {
+  // Reversible Outbound Email Automation Guard:
+  // Suppress strictly email-only N8N events when ENABLE_OUTBOUND_EMAIL_AUTOMATION=false,
+  // while allowing shared/SMS N8N events to continue with email delivery instructions removed.
+  const outboundEmailCheck = shouldAllowOutboundEmailAutomation(process.env);
+  if (!outboundEmailCheck.allowed && EMAIL_ONLY_N8N_EVENTS.has(eventType)) {
+    console.log(`[N8N_WEBHOOK] 🛡️ Outbound email-only event "${eventType}" suppressed (${outboundEmailCheck.reason})`);
+    return {
+      success: true,
+      skipped: true,
+      disabled: true,
+      suppressed: true,
+      event: eventType,
+      reason: outboundEmailCheck.reason,
+    };
+  }
+
   // Safety Guard: Block live N8N webhook calls in local development unless explicitly enabled
   const webhookCheck = shouldAllowExternalWebhooks(process.env);
   if (!webhookCheck.allowed) {
@@ -901,6 +954,15 @@ const dispatchN8NWebhook = async (eventType, payload) => {
     }
     if (formattedPayload.data && formattedPayload.data[f]) {
       formattedPayload.data[f] = normalizePhoneNumber(formattedPayload.data[f]);
+    }
+  }
+
+  // For shared/dual-channel N8N events when outbound email is disabled:
+  // preserve all SMS/phone/task payloads while stripping email fields & instructing N8N to skip email.
+  if (!outboundEmailCheck.allowed) {
+    stripEmailInstructions(formattedPayload);
+    if (formattedPayload.data && typeof formattedPayload.data === 'object') {
+      stripEmailInstructions(formattedPayload.data);
     }
   }
 

@@ -4,6 +4,7 @@ const { sendEmail } = require('./notification/providers/email.provider');
 const { sendSms } = require('./notification/providers/sms.provider');
 const { dispatchN8NWebhook } = require('./webhook.service');
 const { isUKLandline, canReceiveSMS } = require('../utils/phoneNormalizer');
+const { shouldAllowOutboundEmailAutomation } = require('../config/runtimeSafety');
 
 let ioInstance = null;
 
@@ -118,6 +119,22 @@ const notificationService = {
     connection = null
   }) {
     const db = connection || pool;
+
+    // Reversible Outbound Email Automation Guard:
+    // When ENABLE_OUTBOUND_EMAIL_AUTOMATION=false, suppress email-only notifications and
+    // strip 'EMAIL' from dual-channel notifications while keeping SMS, IN_APP, and mobile push intact.
+    const outboundEmailCheck = shouldAllowOutboundEmailAutomation(process.env);
+    const originalChannels = Array.isArray(channels) ? [...channels] : ['IN_APP'];
+    const wasEmailOnlyNotification =
+      originalChannels.length > 0 && originalChannels.every(c => c === 'EMAIL');
+
+    if (!outboundEmailCheck.allowed) {
+      channels = originalChannels.filter(c => c !== 'EMAIL');
+      contactEmail = null;
+      if (wasEmailOnlyNotification) {
+        skipWebhook = true;
+      }
+    }
 
     // STRICT CLIENT & TENANT POLICY:
     // Tenants NEVER receive emails. All tenant communications are strictly SMS-based.
@@ -251,7 +268,7 @@ const notificationService = {
           title,
           message: finalMessage,
           recipientUserId,
-          contactEmail: isTenantSmsOnlyAction ? null : contactEmail,
+          contactEmail: (isTenantSmsOnlyAction || !outboundEmailCheck.allowed) ? null : contactEmail,
           contactPhone,
           actionUrl,
           entityType: relatedEntityType,
@@ -260,6 +277,7 @@ const notificationService = {
           technicianPhone,
           propertyAddress,
           data: sanitizedData || structuredData || null,
+          ...(!outboundEmailCheck.allowed ? { skipEmail: true, sendEmail: false } : {}),
         };
 
         if (type === 'TASK_ASSIGNED' || type === 'TASK_REASSIGNED') {

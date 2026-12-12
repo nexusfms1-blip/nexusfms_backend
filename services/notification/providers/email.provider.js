@@ -3,7 +3,22 @@
  * In production, this would wrap Nodemailer, SendGrid, SES, etc.
  */
 
+const { shouldAllowOutboundEmailAutomation } = require('../../../config/runtimeSafety');
+
 const sendEmail = async ({ to, subject, body }) => {
+  const emailCheck = shouldAllowOutboundEmailAutomation(process.env);
+  if (!emailCheck.allowed) {
+    console.log(`[EMAIL_PROVIDER] 🛡️ Outbound email suppressed for ${to || 'recipient'} (${emailCheck.reason})`);
+    return {
+      success: true,
+      skipped: true,
+      disabled: true,
+      provider: 'EMAIL_DISABLED',
+      reason: emailCheck.reason,
+      messageId: null,
+    };
+  }
+
   console.log(`[EMAIL_PROVIDER] ✉️ Sending Email to ${to}`);
   console.log(`[EMAIL_PROVIDER] Subject: ${subject}`);
   

@@ -1,5 +1,6 @@
 const { pool } = require('../config/db');
 const notificationService = require('../services/notification.service');
+const { shouldAllowOutboundEmailAutomation } = require('../config/runtimeSafety');
 
 const ESCALATION_DELAY_HOURS = parseInt(process.env.TENANT_NO_REPLY_DELAY_HOURS || '72', 10); // 3 days (72 hours)
 
@@ -13,6 +14,12 @@ const ESCALATION_DELAY_HOURS = parseInt(process.env.TENANT_NO_REPLY_DELAY_HOURS 
  * 4. Strictly prevents duplicate emails by checking pm_no_reply_escalated_at IS NULL.
  */
 const runTenantNoReplyEscalationJob = async () => {
+  const emailCheck = shouldAllowOutboundEmailAutomation(process.env);
+  if (!emailCheck.allowed) {
+    console.log(`[TenantNoReplyJob] 🛡️ Skipped email-only escalation job (${emailCheck.reason})`);
+    return { skipped: true, disabled: true, reason: emailCheck.reason };
+  }
+
   console.log('[TenantNoReplyJob] 🔍 Checking for work orders pending tenant response > 72h...');
   try {
     const [pendingOrders] = await pool.query(
@@ -176,6 +183,12 @@ Nexus FMS Team`;
 };
 
 const initTenantNoReplyScheduler = () => {
+  const emailCheck = shouldAllowOutboundEmailAutomation(process.env);
+  if (!emailCheck.allowed) {
+    console.log(`[TenantNoReplyJob] 🛡️ Email-only escalation scheduler NOT started (${emailCheck.reason})`);
+    return;
+  }
+
   // Run on startup, then every 1 hour (3600000 ms)
   runTenantNoReplyEscalationJob();
   setInterval(runTenantNoReplyEscalationJob, 60 * 60 * 1000);
