@@ -44,7 +44,7 @@ const formatJobRow = (r, role) => {
   }
 
   const maskedStage =
-    userRole === 'MAINTENANCE_STAFF' && ['Invoiced', 'Invoice'].includes(r.pipeline_stage)
+    role === 'MAINTENANCE_STAFF' && ['Invoiced', 'Invoice'].includes(r.pipeline_stage)
       ? 'Completed Jobs'
       : r.pipeline_stage;
 
@@ -625,7 +625,7 @@ const dispatchJob = async (req, res, next) => {
       );
 
       if (dispatchConflictRows.length > 0) {
-        await connection.query('SELECT RELEASE_LOCK(?)', [dispatchLockKey]).catch(() => {});
+        await connection.query('SELECT RELEASE_LOCK(?)', [dispatchLockKey]).catch(() => { });
         dispatchLockKey = null;
         await connection.rollback();
         connection.release();
@@ -635,7 +635,7 @@ const dispatchJob = async (req, res, next) => {
         });
       }
     } catch (conflictErr) {
-      await connection.query('SELECT RELEASE_LOCK(?)', [dispatchLockKey]).catch(() => {});
+      await connection.query('SELECT RELEASE_LOCK(?)', [dispatchLockKey]).catch(() => { });
       dispatchLockKey = null;
       await connection.rollback();
       connection.release();
@@ -669,7 +669,7 @@ const dispatchJob = async (req, res, next) => {
               (work_order_id, staff_id, assigned_by, assignment_type, trade_category, match_score, selection_reason)
              VALUES (?, ?, ?, 'REASSIGNMENT', NULL, 0, ?)`,
             [targetJobId, finalStaffId, req.user?.full_name || 'Office Admin', staffNote]
-          ).catch(() => {});
+          ).catch(() => { });
         }
         await connection.query(
           `INSERT INTO appointment_history (
@@ -727,7 +727,7 @@ const dispatchJob = async (req, res, next) => {
     );
 
     await connection.commit();
-    await connection.query('SELECT RELEASE_LOCK(?)', [dispatchLockKey]).catch(() => {});
+    await connection.query('SELECT RELEASE_LOCK(?)', [dispatchLockKey]).catch(() => { });
     dispatchLockKey = null;
     connection.release();
 
@@ -817,7 +817,7 @@ const dispatchJob = async (req, res, next) => {
         "SELECT sp.id, sp.user_id, u.full_name, u.phone as staff_phone, u.phone as user_phone, u.email FROM staff_profiles sp JOIN users u ON sp.user_id = u.id WHERE sp.id = ?",
         [finalStaffId]
       );
-      
+
       if (staffUserRows.length > 0) {
         const staff = staffUserRows[0];
         const newAssignMsg = `You have been assigned to Job #${jobNum}: ${updatedRows[0]?.title || 'Maintenance Task'} at ${updatedRows[0]?.live_property_address || updatedRows[0]?.property_address || ''} on ${targetDate} (${targetSlot}). View task: ${directJobActionUrl}`;
@@ -924,9 +924,9 @@ const dispatchJob = async (req, res, next) => {
     });
   } catch (err) {
     if (dispatchLockKey) {
-      await connection.query('SELECT RELEASE_LOCK(?)', [dispatchLockKey]).catch(() => {});
+      await connection.query('SELECT RELEASE_LOCK(?)', [dispatchLockKey]).catch(() => { });
     }
-    await connection.rollback().catch(() => {});
+    await connection.rollback().catch(() => { });
     connection.release();
     next(err);
   }

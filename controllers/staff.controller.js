@@ -281,8 +281,8 @@ const createStaff = async (req, res, next) => {
     }
 
     // Generate unique email if not provided
-    const staffEmail = (email && email.trim() !== '') 
-      ? email.trim().toLowerCase() 
+    const staffEmail = (email && email.trim() !== '')
+      ? email.trim().toLowerCase()
       : `tech.${Date.now()}@nexusfms.com`;
 
     // Hash provided password or default for new technician account
@@ -305,7 +305,7 @@ const createStaff = async (req, res, next) => {
     const userId = userResult.insertId;
     const staffCode = `STF-${100 + userId}`;
     const staffColor = color || '#009bf2';
-    
+
     let daysArray = workingDays;
     if (typeof daysArray === 'string') {
       try {
@@ -550,7 +550,7 @@ const updateStaff = async (req, res, next) => {
         [staffName, staffPhone, staffEmail, staffAvatar, staffAvatar, userId]
       );
     }
-    
+
     if (password && password.trim() !== '') {
       const salt = await bcrypt.genSalt(10);
       const hashedPassword = await bcrypt.hash(password.trim(), salt);
@@ -596,6 +596,59 @@ const updateStaff = async (req, res, next) => {
       finalUnavailJson = typeof raw === 'string' ? raw : JSON.stringify(raw);
     }
 
+    // Guard: approved Annual Leave dates must never be removed from the Staff page.
+    // Re-add any approved (current/future) leave days missing from the incoming block list.
+    if (hasLeaveUpdate) {
+      try {
+        const [approvedLeaves] = await connection.query(
+          `SELECT id, start_date, end_date, reason
+           FROM staff_leave_requests
+           WHERE staff_id = ? AND status = 'APPROVED' AND end_date >= CURDATE()`,
+          [profileId]
+        );
+
+        if (approvedLeaves.length > 0) {
+          let blocks = [];
+          try { blocks = finalUnavailJson ? JSON.parse(finalUnavailJson) : []; } catch { blocks = []; }
+          if (!Array.isArray(blocks)) blocks = [];
+
+          const coveredDates = new Set(
+            blocks
+              .map((b) => (typeof b === 'string' ? b : (b && (b.isFullDay || !b.startTime) ? b.date : null)))
+              .filter(Boolean)
+          );
+
+          for (const lv of approvedLeaves) {
+            const start = String(lv.start_date).slice(0, 10);
+            const end = String(lv.end_date).slice(0, 10);
+            const guardDates = [];
+            const cur = new Date(`${start}T00:00:00Z`);
+            const last = new Date(`${end}T00:00:00Z`);
+            while (cur <= last && guardDates.length <= 366) {
+              guardDates.push(cur.toISOString().slice(0, 10));
+              cur.setUTCDate(cur.getUTCDate() + 1);
+            }
+            for (const d of guardDates) {
+              if (!coveredDates.has(d)) {
+                blocks.push({
+                  id: `annual-leave-${lv.id}-${d}`,
+                  date: d,
+                  isFullDay: true,
+                  reason: lv.reason ? `Annual Leave: ${lv.reason}` : 'Annual Leave (Approved)',
+                  leaveRequestId: lv.id,
+                });
+                coveredDates.add(d);
+              }
+            }
+          }
+
+          finalUnavailJson = blocks.length > 0 ? JSON.stringify(blocks) : null;
+        }
+      } catch (leaveGuardErr) {
+        // If the annual leave table does not exist yet, skip the guard silently.
+        if (leaveGuardErr.code !== 'ER_NO_SUCH_TABLE') throw leaveGuardErr;
+      }
+    }
     await connection.query(
       `UPDATE staff_profiles SET 
         role_title = COALESCE(?, role_title),
@@ -735,7 +788,7 @@ const deleteStaff = async (req, res, next) => {
         let ids = [];
         try {
           ids = typeof j.assigned_staff_ids === 'string' ? JSON.parse(j.assigned_staff_ids) : j.assigned_staff_ids;
-        } catch (e) {}
+        } catch (e) { }
         if (Array.isArray(ids) && ids.some(x => normalizeStaffId(x) === targetProfileId)) {
           const updatedIds = ids.filter(x => normalizeStaffId(x) !== targetProfileId);
           await connection.query('UPDATE work_orders SET assigned_staff_ids = ? WHERE id = ?', [
@@ -771,7 +824,7 @@ const deleteStaff = async (req, res, next) => {
     // Only hard-delete if the staff member has ZERO historical work, reports, photos, or logs
     try {
       await connection.query('DELETE FROM notifications WHERE user_id = ?', [userId]);
-    } catch (notifErr) {}
+    } catch (notifErr) { }
     await connection.query('DELETE FROM staff_profiles WHERE id = ?', [profileId]);
     await connection.query('DELETE FROM users WHERE id = ?', [userId]);
 
@@ -786,7 +839,7 @@ const deleteStaff = async (req, res, next) => {
   } catch (err) {
     try {
       await connection.rollback();
-    } catch (rbErr) {}
+    } catch (rbErr) { }
     connection.release();
     next(err);
   }

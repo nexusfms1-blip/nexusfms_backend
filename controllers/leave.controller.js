@@ -307,9 +307,9 @@ const createLeaveRequest = async (req, res, next) => {
             actionUrl: '/admin/leave',
             channels: ['IN_APP'],
             skipWebhook: true,
-          }).catch(() => {});
+          }).catch(() => { });
         }
-      } catch {}
+      } catch { }
     })();
 
     const [createdRows] = await pool.query(
@@ -501,9 +501,10 @@ const reviewLeaveRequest = async (req, res, next) => {
     await connection.beginTransaction();
 
     const [rows] = await connection.query(
-      `SELECT r.*, sp.unavailable_dates, sp.annual_leave_allowance
+      `SELECT r.*, sp.unavailable_dates_json, sp.annual_leave_allowance, u.role AS requester_role
        FROM staff_leave_requests r
        JOIN staff_profiles sp ON r.staff_id = sp.id
+       JOIN users u ON r.user_id = u.id
        WHERE r.id = ?
        FOR UPDATE`,
       [requestId]
@@ -550,10 +551,10 @@ const reviewLeaveRequest = async (req, res, next) => {
       [decision, req.user.id, reviewNotes || null, requestId]
     );
 
-    // On APPROVED: sync approved leave dates into staff_profiles.unavailable_dates
+    // On APPROVED: sync approved leave dates into staff_profiles.unavailable_dates_json
     // so Dispatch Calendar & Booking availability automatically respect the leave.
     if (decision === 'APPROVED') {
-      const existingBlocks = parseUnavailableDates(leaveReq.unavailable_dates);
+      const existingBlocks = parseUnavailableDates(leaveReq.unavailable_dates_json);
       const startStr = formatDateOnly(leaveReq.start_date);
       const endStr = formatDateOnly(leaveReq.end_date);
       const dateList = expandDateRange(startStr, endStr);
@@ -577,30 +578,33 @@ const reviewLeaveRequest = async (req, res, next) => {
       if (newBlocks.length > 0) {
         const mergedBlocks = [...existingBlocks, ...newBlocks];
         await connection.query(
-          'UPDATE staff_profiles SET unavailable_dates = ? WHERE id = ?',
+          'UPDATE staff_profiles SET unavailable_dates_json = ? WHERE id = ?',
           [JSON.stringify(mergedBlocks), leaveReq.staff_id]
         );
       }
     }
-
     await connection.commit();
     connection.release();
 
     // Non-blocking notification to the requesting staff member
     const startStr = formatDateOnly(leaveReq.start_date);
     const endStr = formatDateOnly(leaveReq.end_date);
+    const requesterRole = leaveReq.requester_role || 'MAINTENANCE_STAFF';
+    const leavePageUrl = requesterRole === 'OFFICE_TEAM' ? '/office/leave'
+      : (requesterRole === 'OFFICE_ADMIN' || requesterRole === 'SUPER_ADMIN') ? '/admin/leave'
+        : '/maintenance/leave';
     notificationService.createNotification({
       recipientUserId: leaveReq.user_id,
-      recipientRole: 'MAINTENANCE_STAFF',
+      recipientRole: requesterRole,
       type: decision === 'APPROVED' ? 'LEAVE_REQUEST_APPROVED' : 'LEAVE_REQUEST_REJECTED',
       title: `Annual Leave ${decision === 'APPROVED' ? 'Approved' : 'Rejected'}`,
       message: `Your annual leave request (${startStr} to ${endStr}, ${leaveReq.days_requested} day(s)) was ${decision.toLowerCase()}.${reviewNotes ? ` Note: ${reviewNotes}` : ''}`,
       relatedEntityType: 'staff_leave_requests',
       relatedEntityId: requestId,
-      actionUrl: '/maintenance/leave',
+      actionUrl: leavePageUrl,
       channels: ['IN_APP'],
       skipWebhook: true,
-    }).catch(() => {});
+    }).catch(() => { });
 
     const [updatedRows] = await pool.query(
       `SELECT r.*, u.full_name AS staff_name, sp.staff_code, u.role AS staff_role, rev.full_name AS reviewed_by_name
@@ -618,7 +622,7 @@ const reviewLeaveRequest = async (req, res, next) => {
       data: formatLeaveRow(updatedRows[0]),
     });
   } catch (err) {
-    try { await connection.rollback(); } catch {}
+    try { await connection.rollback(); } catch { }
     connection.release();
     if (isMigrationMissingError(err)) return handleMigrationMissing(res);
     next(err);

@@ -102,8 +102,8 @@ const formatJobTitle = (rawTitle, jobNumber, managerName, address, description, 
 
 // Helper to format raw database row to Frontend job object
 const formatJobRow = (r, role) => {
-  const assignedStaffIds = r.assigned_staff_ids 
-    ? (typeof r.assigned_staff_ids === 'string' ? JSON.parse(r.assigned_staff_ids) : r.assigned_staff_ids) 
+  const assignedStaffIds = r.assigned_staff_ids
+    ? (typeof r.assigned_staff_ids === 'string' ? JSON.parse(r.assigned_staff_ids) : r.assigned_staff_ids)
     : (r.assigned_staff_id ? [r.assigned_staff_id] : []);
 
   // Sanitize resident/tenant vs manager:
@@ -148,7 +148,7 @@ const formatJobRow = (r, role) => {
   const jobTasksList = normalizeJobTasks(r.job_tasks);
 
   const maskedStage =
-    userRole === 'MAINTENANCE_STAFF' && ['Invoiced', 'Invoice'].includes(r.pipeline_stage)
+    role === 'MAINTENANCE_STAFF' && ['Invoiced', 'Invoice'].includes(r.pipeline_stage)
       ? 'Completed Jobs'
       : r.pipeline_stage;
 
@@ -194,7 +194,7 @@ const formatJobRow = (r, role) => {
     updatedAt: formatDateToISO(r.updated_at),
     updatedAtRaw: r.updated_at || null,
     bookingStatus: r.booking_status || null,
-    
+
     // Cancellation Properties
     cancellationType: r.cancellation_type || null,
     cancellationReason: r.cancellation_reason || null,
@@ -215,7 +215,7 @@ const formatJobRow = (r, role) => {
   // Financials
   const quoteAmount = r.quote_amount ? parseFloat(r.quote_amount) : 0;
   const totalMaterialCost = r.total_material_cost ? parseFloat(r.total_material_cost) : 0;
-  
+
   job.quoteAmount = quoteAmount;
   job.totalMaterialCost = totalMaterialCost;
   job.revenue = quoteAmount;
@@ -240,7 +240,7 @@ const formatJobRow = (r, role) => {
     delete job.profit;
     delete job.profitMargin;
   }
-  
+
   return job;
 };
 
@@ -1370,11 +1370,11 @@ const updateJobStatus = async (req, res, next) => {
           }
           await lockConn.commit();
         } catch (lockErr) {
-          await lockConn.rollback().catch(() => {});
+          await lockConn.rollback().catch(() => { });
           throw lockErr;
         } finally {
           for (const key of acquiredLocks) {
-            await lockConn.query('SELECT RELEASE_LOCK(?)', [key]).catch(() => {});
+            await lockConn.query('SELECT RELEASE_LOCK(?)', [key]).catch(() => { });
           }
           lockConn.release();
         }
@@ -1605,7 +1605,7 @@ const updateJobStatus = async (req, res, next) => {
             if (prevStaffId && sNameMap[Number(prevStaffId)]) prevTechName = sNameMap[Number(prevStaffId)];
             if (targetStaffId && sNameMap[Number(targetStaffId)]) nextTechName = sNameMap[Number(targetStaffId)];
           }
-        } catch (nameErr) {}
+        } catch (nameErr) { }
 
         const reasonText = (prevStaffId !== null && prevStaffId !== undefined)
           ? `Reassigned from ${prevTechName} to ${nextTechName} by ${req.user?.full_name || 'Office Admin'}`
@@ -1712,7 +1712,7 @@ const updateJobStatus = async (req, res, next) => {
           req.user?.role || 'OFFICE_ADMIN',
           JSON.stringify({ fromStage: existingJob.pipeline_stage, toStage: newStage }),
         ]
-      ).catch(() => {});
+      ).catch(() => { });
     }
 
     if (
@@ -1735,15 +1735,15 @@ const updateJobStatus = async (req, res, next) => {
           const idsToResolve = [prevStaffId, targetStaffId].filter(v => v !== null && v !== undefined);
           const [staffRowsResolved] = idsToResolve.length > 0
             ? await pool.query(
-                `SELECT sp.id, u.full_name FROM staff_profiles sp JOIN users u ON sp.user_id = u.id WHERE sp.id IN (?)`,
-                [idsToResolve]
-              )
+              `SELECT sp.id, u.full_name FROM staff_profiles sp JOIN users u ON sp.user_id = u.id WHERE sp.id IN (?)`,
+              [idsToResolve]
+            )
             : [[]];
           const nm = Object.fromEntries(staffRowsResolved.map(r => [Number(r.id), r.full_name]));
           const fromLabel = prevStaffId ? (nm[Number(prevStaffId)] || `Staff #${prevStaffId}`) : 'Unassigned';
           const toLabel = targetStaffId ? (nm[Number(targetStaffId)] || `Staff #${targetStaffId}`) : 'Unassigned';
           detailNote = `Reassigned from ${fromLabel} to ${toLabel}${schedChanged ? ' (with schedule update)' : ''} by ${req.user?.full_name || 'Admin'}.`;
-        } catch (resolveErr) {}
+        } catch (resolveErr) { }
       }
 
       await pool.query(
@@ -1763,7 +1763,7 @@ const updateJobStatus = async (req, res, next) => {
           reasonTxt,
           detailNote,
         ]
-      ).catch(() => {});
+      ).catch(() => { });
     }
 
     if (newStage === 'Quotes' && existingJob.pipeline_stage !== 'Quotes') {
@@ -1998,7 +1998,7 @@ const cancelJob = async (req, res, next) => {
         schedDate = String(job.scheduled_date).substring(0, 10);
       }
     }
-    
+
     if (schedDate && job.scheduled_time_slot) {
       try {
         validateCancellationWindow(schedDate, job.scheduled_time_slot);
@@ -2061,7 +2061,7 @@ const cancelJob = async (req, res, next) => {
 
     // 5. Handle File Upload if Tenant Cancelled
     if (req.file) {
-       await connection.query(
+      await connection.query(
         `INSERT INTO cancellation_media_uploads (
           work_order_id, appointment_history_id, file_name, file_path, mime_type, file_size_bytes, uploaded_by
         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -2085,7 +2085,7 @@ const cancelJob = async (req, res, next) => {
     // 7. Notify Office Team and Admin using the central dispatcher
     const [officeUsers] = await connection.query("SELECT id, role FROM users WHERE role IN ('OFFICE_ADMIN', 'OFFICE_TEAM')");
     const dispatcher = require('../services/notification.service');
-    
+
     const notificationType = cancellationType === 'TECHNICIAN_CANCELLED' ? 'TECHNICIAN_CANCELLED' : 'TENANT_CANCELLED';
     const notificationTitle = cancellationType === 'TECHNICIAN_CANCELLED' ? 'Urgent: Tech Cancelled Job' : 'Job Cancelled by Tenant';
     const messageTemplate = `Job #{{id}} ({{title}}) cancelled. Reason: {{reason}}. Rebooking required.`;
@@ -2112,22 +2112,22 @@ const cancelJob = async (req, res, next) => {
 
     // Optionally notify Tenant (via central dispatcher)
     if (cancellationType === 'TECHNICIAN_CANCELLED' && job.resident_name) {
-       const [residentRows] = await connection.query('SELECT email, phone FROM residents WHERE full_name = ? LIMIT 1', [job.resident_name]);
-       const residentEmail = residentRows.length > 0 ? residentRows[0].email : null;
-       const residentPhone = residentRows.length > 0 ? residentRows[0].phone : null;
+      const [residentRows] = await connection.query('SELECT email, phone FROM residents WHERE full_name = ? LIMIT 1', [job.resident_name]);
+      const residentEmail = residentRows.length > 0 ? residentRows[0].email : null;
+      const residentPhone = residentRows.length > 0 ? residentRows[0].phone : null;
 
-       await dispatcher.dispatch({
-         recipientUserId: null,
-         recipientRole: 'TENANT',
-         type: 'TECHNICIAN_CANCELLED',
-         title: 'Appointment Update — New Appointment Required',
-         messageTemplate: `Hi {{resident_name}},\n\nWe sincerely apologize, but your upcoming maintenance appointment has been cancelled. Please select a new appointment time using the booking link we will send you shortly.`,
-         structuredData: { resident_name: job.resident_name },
-         channels: ['SMS'],
-         contactEmail: null,
-         contactPhone: residentPhone,
-         connection
-       });
+      await dispatcher.dispatch({
+        recipientUserId: null,
+        recipientRole: 'TENANT',
+        type: 'TECHNICIAN_CANCELLED',
+        title: 'Appointment Update — New Appointment Required',
+        messageTemplate: `Hi {{resident_name}},\n\nWe sincerely apologize, but your upcoming maintenance appointment has been cancelled. Please select a new appointment time using the booking link we will send you shortly.`,
+        structuredData: { resident_name: job.resident_name },
+        channels: ['SMS'],
+        contactEmail: null,
+        contactPhone: residentPhone,
+        connection
+      });
     }
 
     // Additive notification to original work-order sender — DEFERRED until after commit (P0-3).
@@ -2362,7 +2362,7 @@ const getAssignmentHistory = async (req, res, next) => {
         if (ah.actionType === 'COMPLETION') continue;
         let parsedNotes = null;
         if (ah.notes && typeof ah.notes === 'string' && ah.notes.startsWith('{')) {
-          try { parsedNotes = JSON.parse(ah.notes); } catch {}
+          try { parsedNotes = JSON.parse(ah.notes); } catch { }
         }
         timeline.push({
           id: `ah-${ah.id}`,
@@ -2664,8 +2664,8 @@ const sendQuoteToManager = async (req, res, next) => {
     }
 
     const wo = woRows[0];
-    const targetQuoteAmount = (quote_amount !== undefined && quote_amount !== null) 
-      ? parseFloat(quote_amount) 
+    const targetQuoteAmount = (quote_amount !== undefined && quote_amount !== null)
+      ? parseFloat(quote_amount)
       : ((quoteAmount !== undefined && quoteAmount !== null) ? parseFloat(quoteAmount) : (wo.quote_amount !== null ? parseFloat(wo.quote_amount) : 0));
 
     const targetManagerEmail = (manager_email || managerEmail || wo.manager_email || wo.original_sender_email || '').trim();
