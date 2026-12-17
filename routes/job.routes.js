@@ -15,6 +15,8 @@ const {
   updateJobTasks,
   resendBookingRequest,
   bulkSendReminders,
+  getJobReviewTracking,
+  updateJobReviewStatus,
 } = require('../controllers/job.controller');
 const { authenticateToken, authorizeRoles } = require('../middleware/auth.middleware');
 
@@ -29,6 +31,7 @@ router.get('/', getJobs);
 router.get('/:id', getJobById);
 router.get('/:id/assignment-history', authorizeRoles('OFFICE_ADMIN', 'OFFICE_TEAM', 'MAINTENANCE_STAFF'), getAssignmentHistory);
 router.get('/:id/completion-evidence', authorizeRoles('OFFICE_ADMIN', 'OFFICE_TEAM', 'MAINTENANCE_STAFF'), getJobCompletionEvidence);
+router.get('/:id/review-tracking', authorizeRoles('OFFICE_ADMIN', 'SUPER_ADMIN'), getJobReviewTracking);
 
 // Bulk Reminder to Tenants in Section (Office Admin & Office Team)
 router.post('/bulk-reminder', authorizeRoles('OFFICE_ADMIN', 'OFFICE_TEAM', 'SUPER_ADMIN'), bulkSendReminders);
@@ -56,6 +59,9 @@ router.put('/:id/status', updateJobStatus);
 
 // Tick / Update Job Description Checklist Boxes (Office Admin, Office Team & Maintenance Staff)
 router.put('/:id/tasks', authorizeRoles('OFFICE_ADMIN', 'OFFICE_TEAM', 'MAINTENANCE_STAFF'), updateJobTasks);
+
+// Google Review SMS Status Control (Office Admin Only — stops/marks REVIEW_SUBMITTED or STOP_REMINDERS)
+router.put('/:id/review-status', authorizeRoles('OFFICE_ADMIN', 'SUPER_ADMIN'), updateJobReviewStatus);
 
 // Cancel/Reschedule Endpoint (Office Admin & Office Team Only — Technicians cannot cancel/reschedule)
 router.post('/:id/cancel', authorizeRoles('OFFICE_ADMIN', 'OFFICE_TEAM', 'SUPER_ADMIN'), upload.single('proof'), cancelJob);

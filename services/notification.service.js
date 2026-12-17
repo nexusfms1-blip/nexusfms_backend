@@ -116,7 +116,8 @@ const notificationService = {
     technicianPhone = null,
     propertyAddress = null,
     skipWebhook = false,
-    connection = null
+    connection = null,
+    retryDelayMs = 1000
   }) {
     const db = connection || pool;
 
@@ -150,6 +151,7 @@ const notificationService = {
     const sanitizedData = sanitizePayload(recipientRole, structuredData);
     const finalMessage = formatMessage(messageTemplate, sanitizedData);
     let notificationId = null;
+    let smsOutcome = null;
 
     try {
       if (channels.includes('IN_APP') && recipientUserId && recipientRole !== 'TENANT') {
@@ -177,8 +179,15 @@ const notificationService = {
       }
 
       // Automatic fallback: if contactPhone or contactEmail is missing, resolve directly from work_orders & residents
-      // Tenant-only actions (Booking Requests & Quote Photo Requests) are strictly SMS-based — never fallback contactEmail for them!
-      const isTenantSmsOnlyAction = type === 'BOOKING_REQUEST' || type === 'BOOKING_REMINDER' || type === 'QUOTE_PHOTO_REQUEST' || type === 'QUOTE_PHOTO_REMINDER' || !channels.includes('EMAIL');
+      // Tenant-only actions (Booking Requests, Quote Photo Requests & Google Reviews) are strictly SMS-based — never fallback contactEmail for them!
+      const isTenantSmsOnlyAction =
+        type === 'BOOKING_REQUEST' ||
+        type === 'BOOKING_REMINDER' ||
+        type === 'QUOTE_PHOTO_REQUEST' ||
+        type === 'QUOTE_PHOTO_REMINDER' ||
+        type === 'GOOGLE_REVIEW_INVITATION' ||
+        type === 'GOOGLE_REVIEW_REMINDER' ||
+        !channels.includes('EMAIL');
 
       if ((!contactPhone || (!contactEmail && !isTenantSmsOnlyAction)) && relatedEntityType === 'work_orders' && relatedEntityId) {
         try {
@@ -224,18 +233,18 @@ const notificationService = {
       if (channels.includes('SMS') && contactPhone) {
         if (isUKLandline(contactPhone)) {
           console.warn(`[NotificationService] ⚠️ SMS dispatch skipped for ${contactPhone}: UK landline detected. SMS can only be delivered to mobile numbers.`);
+          smsOutcome = { success: false, skipped: true, reason: 'UK landline detected' };
         } else {
           try {
-            let smsResult = null;
-            await this._processChannelDelivery(db, notificationId, 'SMS', contactPhone, async () => {
-              smsResult = await sendSms({ to: contactPhone, message: finalMessage });
-              return smsResult;
-            }, relatedEntityType === 'work_orders' ? relatedEntityId : null);
-            if (smsResult && smsResult.success && smsResult.provider === 'TWILIO') {
+            smsOutcome = await this._processChannelDelivery(db, notificationId, 'SMS', contactPhone, async () => {
+              return await sendSms({ to: contactPhone, message: finalMessage });
+            }, relatedEntityType === 'work_orders' ? relatedEntityId : null, { retryDelayMs });
+            if (smsOutcome && smsOutcome.success && smsOutcome.provider === 'TWILIO') {
               smsDeliveredViaTwilio = true;
             }
           } catch (e) {
             console.warn('[NotificationService] SMS delivery failed:', e.message);
+            smsOutcome = { success: false, failed: true, error: e.message };
           }
         }
       }
@@ -626,14 +635,25 @@ const notificationService = {
         });
       }
 
+      return {
+        notificationId,
+        sms: smsOutcome,
+        smsDelivered: Boolean(smsOutcome && smsOutcome.success === true),
+      };
     } catch (error) {
       console.error('[NotificationService] Dispatch failed:', error);
-      if (connection) throw error; 
+      if (connection) throw error;
+      return {
+        notificationId,
+        sms: smsOutcome || { success: false, failed: true, error: error.message },
+        smsDelivered: false,
+      };
     }
 
   },
 
-  async _processChannelDelivery(db, notificationId, channel, recipient, deliveryFn, workOrderId = null) {
+  async _processChannelDelivery(db, notificationId, channel, recipient, deliveryFn, workOrderId = null, options = {}) {
+    const retryDelayMs = options?.retryDelayMs !== undefined ? options.retryDelayMs : 1000;
     let deliveryId = null;
     try {
       const [trackRes] = await db.query(
@@ -648,15 +668,24 @@ const notificationService = {
     let attempt = 1;
     const maxAttempts = 3;
     let success = false;
+    let skipped = false;
     let providerRes = null;
     let lastError = null;
 
-    while (attempt <= maxAttempts && !success) {
+    while (attempt <= maxAttempts && !success && !skipped) {
       try {
         if (deliveryId) {
           await db.query('UPDATE notification_delivery SET attempts = ?, last_attempt_at = NOW() WHERE id = ?', [attempt, deliveryId]).catch(() => {});
         }
         providerRes = await deliveryFn();
+        if (!providerRes || providerRes.success === false) {
+          if (providerRes && providerRes.skipped) {
+            skipped = true;
+            lastError = new Error(providerRes.reason || 'Delivery skipped by provider');
+            break;
+          }
+          throw new Error(providerRes?.error || providerRes?.reason || `Provider returned unsuccessful ${channel} result`);
+        }
         success = true;
         if (deliveryId) {
           await db.query(
@@ -667,8 +696,24 @@ const notificationService = {
       } catch (error) {
         lastError = error;
         attempt++;
-        if (attempt <= maxAttempts) await new Promise(r => setTimeout(r, 1000 * attempt));
+        if (attempt <= maxAttempts && retryDelayMs > 0) await new Promise(r => setTimeout(r, retryDelayMs * attempt));
       }
+    }
+
+    if (skipped) {
+      if (deliveryId) {
+        await db.query(
+          `UPDATE notification_delivery SET status = 'SKIPPED', failed_at = NOW(), provider = ?, error_message = ? WHERE id = ?`,
+          [providerRes?.provider || null, String(lastError?.message || 'Skipped by provider').substring(0, 500), deliveryId]
+        ).catch(() => {});
+      }
+      return {
+        success: false,
+        skipped: true,
+        deliveryId,
+        provider: providerRes?.provider || null,
+        reason: lastError?.message || 'Skipped by provider',
+      };
     }
 
     if (!success) {
@@ -679,7 +724,21 @@ const notificationService = {
         ).catch(() => {});
       }
       console.error(`[NotificationService] Channel ${channel} failed after ${maxAttempts} attempts:`, lastError?.message);
+      return {
+        success: false,
+        failed: true,
+        deliveryId,
+        error: lastError?.message || 'Unknown error',
+      };
     }
+
+    return {
+      success: true,
+      deliveryId,
+      provider: providerRes?.provider || 'EXTERNAL',
+      messageId: providerRes?.messageId || null,
+      mocked: Boolean(providerRes?.mocked),
+    };
   },
 
   /**

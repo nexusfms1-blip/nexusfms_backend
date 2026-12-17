@@ -3,6 +3,7 @@ const { pool } = require('../config/db');
 const notificationService = require('../services/notification.service');
 const QuoteRequestService = require('../services/quoteRequest.service');
 const BookingRequestService = require('../services/bookingRequest.service');
+const GoogleReviewTrackingService = require('../services/googleReviewTracking.service');
 const { uploadMediaFile } = require('../services/cloudinary.service');
 const { dispatchN8NWebhook, getAdminAndOfficeRecipientEmail } = require('../services/webhook.service');
 const { createWorkOrderEntity } = require('../services/workOrder.service');
@@ -677,6 +678,13 @@ const getJobById = async (req, res, next) => {
     formatted.communicationLogs = communicationLogs;
     formatted.communicationLogsCount = communicationLogs.length;
 
+    if (req.user && ['OFFICE_ADMIN', 'SUPER_ADMIN'].includes(req.user.role)) {
+      const reviewInfo = await GoogleReviewTrackingService.getWorkOrderReviewTracking(rows[0].id).catch(() => null);
+      if (reviewInfo && reviewInfo.available) {
+        formatted.reviewTracking = reviewInfo.tracking;
+      }
+    }
+
     res.status(200).json({
       success: true,
       data: formatted,
@@ -699,6 +707,16 @@ const createJob = async (req, res, next) => {
     if (creationResult.shouldTriggerPhotoRequest) {
       QuoteRequestService.triggerAutoPhotoRequest(creationResult.workOrderId).catch(err => {
         console.error('[createJob] Error triggering auto photo request:', err.message);
+      });
+    }
+
+    if (['Invoiced', 'Invoice'].includes(creationResult.jobRow?.pipeline_stage)) {
+      await GoogleReviewTrackingService.handleWorkOrderInvoiced(creationResult.workOrderId, {
+        actorUserId: req.user?.id || null,
+        actorRole: req.user?.role || 'OFFICE_ADMIN',
+        triggerSource: 'JOB_CREATED_INVOICED',
+      }).catch((err) => {
+        console.error('[createJob] Error triggering Google Review SMS:', err.message);
       });
     }
 
@@ -993,6 +1011,16 @@ const moveJobStage = async (req, res, next) => {
       } catch (e) {
         console.warn('[moveJobStage] Error dispatching completed job events:', e.message);
       }
+    }
+
+    if (normalizedStage === 'Invoiced' && !['Invoiced', 'Invoice'].includes(existing[0].pipeline_stage)) {
+      await GoogleReviewTrackingService.handleWorkOrderInvoiced(parseInt(id, 10), {
+        actorUserId: req.user?.id || null,
+        actorRole: req.user?.role || 'OFFICE_ADMIN',
+        triggerSource: 'STAGE_MOVE',
+      }).catch((err) => {
+        console.error('[moveJobStage] Error triggering Google Review SMS:', err.message);
+      });
     }
 
     // Real-Time Asana Sync: Mirror stage movement in Asana
@@ -1844,6 +1872,16 @@ const updateJobStatus = async (req, res, next) => {
           actionUrl: `/admin/pipeline?stage=Jobs Waiting Booking`
         });
       }
+    }
+
+    if (newStage === 'Invoiced' && !['Invoiced', 'Invoice'].includes(existingJob.pipeline_stage)) {
+      await GoogleReviewTrackingService.handleWorkOrderInvoiced(parseInt(id, 10), {
+        actorUserId: req.user?.id || null,
+        actorRole: req.user?.role || 'OFFICE_ADMIN',
+        triggerSource: 'STATUS_UPDATE',
+      }).catch((err) => {
+        console.error('[updateJobStatus] Error triggering Google Review SMS:', err.message);
+      });
     }
 
     const [updatedRows] = await pool.query(
@@ -2969,9 +3007,87 @@ const updateJobTasks = async (req, res, next) => {
   }
 };
 
+// @desc    Get Google Review SMS tracking & audit history for a work order
+// @route   GET /api/v1/jobs/:id/review-tracking
+// @access  Private (Office Admin Only)
+const getJobReviewTracking = async (req, res, next) => {
+  try {
+    if (!req.user || !['OFFICE_ADMIN', 'SUPER_ADMIN'].includes(req.user.role)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden. Only Office Admin can view Google Review tracking status.',
+      });
+    }
+
+    const workOrderId = parseInt(req.params.id, 10);
+    if (!workOrderId || Number.isNaN(workOrderId)) {
+      return res.status(400).json({ success: false, message: 'Invalid work order ID.' });
+    }
+
+    const data = await GoogleReviewTrackingService.getWorkOrderReviewTracking(workOrderId);
+    return res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// @desc    Admin sets Google Review status (REVIEW_SUBMITTED, STOP_REMINDERS, PENDING)
+// @route   PUT /api/v1/jobs/:id/review-status
+// @access  Private (Office Admin Only)
+const updateJobReviewStatus = async (req, res, next) => {
+  try {
+    if (!req.user || !['OFFICE_ADMIN', 'SUPER_ADMIN'].includes(req.user.role)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden. Only Office Admin can update Google Review tracking status.',
+      });
+    }
+
+    const workOrderId = parseInt(req.params.id, 10);
+    if (!workOrderId || Number.isNaN(workOrderId)) {
+      return res.status(400).json({ success: false, message: 'Invalid work order ID.' });
+    }
+
+    const reviewStatus = req.body.review_status !== undefined ? req.body.review_status : req.body.reviewStatus;
+    const notes = req.body.notes !== undefined
+      ? req.body.notes
+      : (req.body.admin_notes !== undefined ? req.body.admin_notes : req.body.adminNotes);
+
+    if (!reviewStatus || typeof reviewStatus !== 'string') {
+      return res.status(400).json({
+        success: false,
+        message: 'review_status is required (REVIEW_SUBMITTED, STOP_REMINDERS, or PENDING).',
+      });
+    }
+
+    const updated = await GoogleReviewTrackingService.updateAdminReviewStatus(workOrderId, {
+      reviewStatus: reviewStatus.trim(),
+      actorUserId: req.user?.id || null,
+      actorRole: req.user?.role || 'OFFICE_ADMIN',
+      notes: typeof notes === 'string' ? notes.trim() : null,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Google Review tracking status updated to '${updated.review_status}'.`,
+      data: updated,
+    });
+  } catch (err) {
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ success: false, message: err.message });
+    }
+    next(err);
+  }
+};
+
 module.exports = {
   remindContractorPhotosReport,
   updateJobTasks,
+  getJobReviewTracking,
+  updateJobReviewStatus,
   getJobs,
   getJobById,
   createJob,
